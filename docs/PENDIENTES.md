@@ -326,3 +326,8 @@ restantes se dan por perdidos o si aparece una vía de recuperación
 empiece a salir `VINCULADO` (o el estado de éxito equivalente) en
 `lead_form_submissions` para un lead real nuevo — eso confirma que
 Advanced Access ya quedó activo.
+
+## Veta (Instagram)
+
+- [ ] Activar el modo automático cuando Lili valide las respuestas con su cuenta de prueba.
+- [ ] Integrar Veta y Olivia (historial compartido de clientes) — fase posterior.

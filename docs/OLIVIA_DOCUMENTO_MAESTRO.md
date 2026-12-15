@@ -325,3 +325,7 @@ Pruebas originales: `test/cadencia-intencion-compra.test.js` (8 casos). 240/240 
 ---
 
 *Fin del documento. Este documento es de actualización OBLIGATORIA — no opcional — al cierre de cualquier sesión de trabajo, sin importar el tamaño del cambio. Ver la sección "REGLA FIJA" al inicio.*
+
+## Veta (Instagram) — servicio independiente en `veta/`
+
+Desde el 15 dic 2026 este repositorio también contiene `veta/`, el servicio que atiende los mensajes directos y comentarios de Instagram vía Zernio. Es un servicio distinto de Olivia en Railway (raíz `veta/`, rama `veta/v1`), con sus propias tablas `veta_*` en la misma base de datos y su propio bot de Telegram. No modifica el código ni el comportamiento de Olivia. Detalles en `veta/README.md`.

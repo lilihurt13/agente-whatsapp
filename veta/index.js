@@ -1,0 +1,127 @@
+'use strict';
+// Veta: servicio que atiende Instagram de Hecho por Lili las 24 horas.
+// Recibe mensajes y comentarios por webhook de Zernio, decide con Claude y
+// avisa a Lili por Telegram. Variables: ver README.md.
+const express = require('express');
+const { Pool } = require('pg');
+const { crearVeta, firmaValida } = require('./nucleo');
+const { crearIA } = require('./ia');
+
+const E = process.env;
+const ZERNIO = 'https://api.zernio.com/v2';
+
+function falta(nombres) { return nombres.filter(function(n) { return !E[n]; }); }
+
+const pool = new Pool({ connectionString: E.DATABASE_URL, ssl: E.DATABASE_URL && /sslmode=require/.test(E.DATABASE_URL) ? { rejectUnauthorized: false } : false });
+
+async function zernioFetch(metodo, ruta, cuerpo, clave) {
+  const h = { Authorization: 'Bearer ' + E.ZERNIO_API_KEY, 'Content-Type': 'application/json' };
+  if (clave) h['Idempotency-Key'] = clave;
+  const r = await fetch(ZERNIO + ruta, { method: metodo, headers: h, body: cuerpo ? JSON.stringify(cuerpo) : undefined });
+  const texto = await r.text();
+  if (!r.ok) throw new Error('Zernio ' + r.status + ': ' + texto.slice(0, 300));
+  return texto ? JSON.parse(texto) : {};
+}
+
+const zernio = {
+  enviarDM: function(conversacion, texto) { return zernioFetch('POST', '/messages', { conversationId: conversacion, message: texto }); },
+  responderComentario: function(idComentario, texto) { return zernioFetch('POST', '/comments/' + encodeURIComponent(idComentario) + '/replies', { text: texto }); }
+};
+
+const TG = 'https://api.telegram.org/bot' + E.VETA_TELEGRAM_TOKEN;
+const telegram = {
+  enviar: async function(texto) {
+    if (!E.VETA_TELEGRAM_TOKEN || !E.TELEGRAM_CHAT_ID) { console.log('[veta] (sin Telegram) ' + texto); return null; }
+    try {
+      const r = await fetch(TG + '/sendMessage', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: E.TELEGRAM_CHAT_ID, text: texto.slice(0, 4000), disable_web_page_preview: true }) });
+      const j = await r.json();
+      if (!j.ok) { console.error('[veta] Telegram rechazó el mensaje: ' + j.error_code + ' ' + j.description); return null; }
+      return j.result.message_id;
+    } catch (e) { console.error('[veta] Telegram no respondió:', e.message); return null; }
+  }
+};
+
+const veta = crearVeta({
+  db: pool, zernio: zernio, telegram: telegram,
+  ia: crearIA({ modelo: E.VETA_MODELO }),
+  config: {
+    pausaHoras: parseFloat(E.VETA_PAUSA_HORAS || '12'),
+    modoInicial: E.VETA_MODO || 'borrador',
+    cuentasPruebaIniciales: E.VETA_CUENTAS_PRUEBA || '',
+    recordarHoras: parseFloat(E.VETA_RECORDAR_HORAS || '2')
+  }
+});
+
+const app = express();
+let ultimoEvento = null;
+
+app.get('/salud', async function(req, res) {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true, modo: await veta.modo(), faltan: falta(['ZERNIO_API_KEY', 'ZERNIO_WEBHOOK_SECRET', 'ANTHROPIC_API_KEY', 'VETA_TELEGRAM_TOKEN', 'TELEGRAM_CHAT_ID']), ultimoEvento: ultimoEvento });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+app.post('/webhooks/zernio', express.raw({ type: '*/*', limit: '2mb' }), async function(req, res) {
+  const cuerpo = req.body ? req.body.toString('utf8') : '';
+  const id = req.get('webhook-id');
+  if (!firmaValida(E.ZERNIO_WEBHOOK_SECRET, id, req.get('webhook-timestamp'), cuerpo, req.get('webhook-signature'))) {
+    return res.status(401).send('firma inválida');
+  }
+  let evt;
+  try { evt = JSON.parse(cuerpo); } catch (e) { return res.status(400).send('json inválido'); }
+  res.status(200).send('ok');
+  ultimoEvento = new Date().toISOString();
+  try {
+    const nuevo = await pool.query('INSERT INTO veta_eventos (id, tipo, payload) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING', [id, evt.type || evt.event || '', evt]);
+    if (!nuevo.rowCount) return; // reintento ya procesado
+    const r = await veta.procesarEvento(evt);
+    console.log('[veta] ' + (evt.type || evt.event) + ' → ' + r.accion);
+  } catch (e) {
+    console.error('[veta] error procesando evento ' + id + ':', e.message);
+    telegram.enviar('⚠️ Veta tuvo un error con un ' + (evt.type || 'evento') + ': ' + e.message.slice(0, 200));
+  }
+});
+
+// Telegram: Veta lee las respuestas y comandos de Lili (consulta larga).
+let desplazamiento = 0;
+async function escucharTelegram() {
+  if (!E.VETA_TELEGRAM_TOKEN) return;
+  try {
+    const r = await fetch(TG + '/getUpdates?timeout=25&offset=' + desplazamiento);
+    const j = await r.json();
+    if (!j.ok) { console.error('[veta] Telegram getUpdates: ' + j.description); await new Promise(function(ok) { setTimeout(ok, 30000); }); }
+    for (const u of (j.result || [])) {
+      desplazamiento = u.update_id + 1;
+      const m = u.message;
+      if (!m || !m.text || String(m.chat.id) !== String(E.TELEGRAM_CHAT_ID)) continue;
+      let resp;
+      try {
+        if (m.reply_to_message) resp = await veta.respuestaDeLili(m.reply_to_message.message_id, m.text);
+        else if (m.text.charAt(0) === '/') resp = await veta.comando(m.text);
+        else resp = 'Para responder a un cliente, responde a su alerta (mantén pulsado el mensaje → Responder). /ayuda para ver comandos.';
+      } catch (e) { resp = '⚠️ No pude hacerlo: ' + e.message.slice(0, 200); }
+      await telegram.enviar(resp);
+    }
+  } catch (e) {
+    console.error('[veta] Telegram:', e.message);
+    await new Promise(function(ok) { setTimeout(ok, 10000); });
+  }
+  setImmediate(escucharTelegram);
+}
+
+async function arrancar() {
+  const f = falta(['DATABASE_URL', 'ZERNIO_API_KEY', 'ZERNIO_WEBHOOK_SECRET', 'ANTHROPIC_API_KEY', 'VETA_TELEGRAM_TOKEN', 'TELEGRAM_CHAT_ID']);
+  if (f.length) console.warn('[veta] faltan variables: ' + f.join(', '));
+  await veta.asegurarTablas();
+  await pool.query("DELETE FROM veta_eventos WHERE recibido_en < NOW() - INTERVAL '30 days'");
+  app.listen(E.PORT || 3000, function() { console.log('[veta] escuchando en el puerto ' + (E.PORT || 3000) + ' · modo ' + (E.VETA_MODO || 'borrador')); });
+  escucharTelegram();
+  setInterval(function() { veta.recordarPendientes().catch(function(e) { console.error('[veta] recordatorio:', e.message); }); }, 15 * 60 * 1000);
+  telegram.enviar('🟣 Veta se encendió. Escríbeme /estado o /ayuda.');
+}
+
+if (require.main === module) arrancar().catch(function(e) { console.error('[veta] no pudo arrancar:', e); process.exit(1); });
+
+module.exports = { app };
