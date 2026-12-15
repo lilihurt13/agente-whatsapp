@@ -1,5 +1,18 @@
 # Pendientes — no urgentes, revisar en sesión futura
 
+## ABIERTO — Fase 0 (15 dic 2026): desplegar con autorización de Lili
+
+Ver `docs/FASE_0_RECUPERACION_Y_SUPERVISION.md`. Pendiente fuera del código:
+1. Nuevo token de bot de Telegram (revocar el anterior) y verificar `TELEGRAM_CHAT_ID`.
+2. Rotar `WEBHOOK_VERIFY_TOKEN` (el valor antiguo está en el historial público) y volver privado el repositorio.
+3. Agregar `META_APP_ID`; renovar `PAGE_ACCESS_TOKEN` (vencido ~2 oct 2026).
+4. Crear cuentas/verificaciones en Healthchecks.io (latido + alertas) y cargar las URLs.
+5. Programar copias de seguridad de Postgres en Railway (o respaldo lógico diario).
+6. Tras el despliegue: ejecutar `scripts/recuperacion_30_dias.js` y revisar con Lili.
+7. Opcional (requiere autorización): importar al CRM los mensajes guardados en `lead_events` `MESSAGE_UNRESOLVABLE`.
+8. Mensajes `unsupported` (encuestas, una sola vista, ediciones): hoy solo alertan; evaluar respuesta automática pidiendo reenviar como texto.
+
+
 ## Cerrado — Bug producto formulario: usar form_name como fallback (11 ago 2026)
 
 **Cerrado (11 ago 2026).** `detectarProductoFormulario()` solo buscaba palabras

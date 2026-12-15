@@ -1,6 +1,6 @@
 # DOCUMENTO MAESTRO — Proyecto Olivia (Hecho por Lili)
 
-**Última actualización:** 5 de agosto de 2026
+**Última actualización:** 15 de diciembre de 2026 (Fase 0, rama sin desplegar)
 **Propósito de este documento:** ser el punto de partida para CUALQUIER asistente de IA nuevo (Claude Code, ChatGPT Codex, o cualquier otro) que retome este proyecto. Si estás retomando el trabajo en una sesión nueva o con una herramienta distinta, pega este documento completo al inicio antes de pedir cualquier cambio. Súbelo también a `docs/OLIVIA_DOCUMENTO_MAESTRO.md` en el repositorio para que quede accesible desde GitHub, no solo en un chat de Claude.
 
 ---
@@ -288,6 +288,22 @@ Pruebas originales: `test/cadencia-intencion-compra.test.js` (8 casos). 240/240 
 
 ---
 
+## FASE 0 (15 dic 2026) — Recuperación y supervisión · EN RAMA, SIN DESPLEGAR
+
+Rama `fase0/recuperacion-y-supervision`. Detalle completo, plan de despliegue y
+reversión: `docs/FASE_0_RECUPERACION_Y_SUPERVISION.md`.
+
+- **Clientes con nombre de usuario de WhatsApp (BSUID):** Meta manda `from_user_id`/`user_id` sin número. Antes se descartaban ("NO MANEJADO"); ahora el BSUID es un identificador válido (`esBsuid`, `esIdentificadorWhatsapp`) y se responde con `recipient`. `leads.whatsapp_phone` puede contener un BSUID (`CO.123…`).
+- **Ecos de la app WhatsApp Business:** `value.message_echoes` → `registrarMensajeDeLili()` (guarda como LILI y pausa). Antes Olivia respondía a conversaciones iniciadas por Lili desde la app.
+- **Telegram:** el 404 = token del bot inválido/revocado. `enviarTelegram()`/`verificarTelegram()` con diagnóstico y estado en `/salud`.
+- **Supervisión (`supervision.js`):** sin respuesta > 15 min, no procesados, WhatsApp, Telegram, vencimientos 15/7/1, cotizador, n8n, backups; latido externo (Healthchecks.io) para detectar caída propia; respaldo de alertas si Telegram falla. Rutas `/salud`, `/supervision`, `/supervision/resolver`.
+- **`last_business_message_at`** ahora se actualiza con cada respuesta de Olivia (antes solo con las de Lili).
+- **Tablas nuevas:** `supervision_alertas`, `credenciales_vencimiento`.
+- **Script:** `scripts/recuperacion_30_dias.js` (solo lectura).
+- **Pruebas:** 282/282.
+
+**Seguridad (pendiente de acción de Lili, fuera de la rama):** el historial público del repo contiene un token antiguo del bot de Telegram y el valor antiguo de `WEBHOOK_VERIFY_TOKEN`; los documentos públicos contienen nombres y teléfonos reales de clientes. Recomendación: revocar/rotar y volver el repositorio privado.
+
 ## 7. PENDIENTES CONOCIDOS
 - Vistas nuevas en el panel para datos del CRM/cotizador
 - `MESSAGE_SENT_BY_OLIVIA` sin conectar (pospuesto a propósito)
@@ -313,6 +329,9 @@ Pruebas originales: `test/cadencia-intencion-compra.test.js` (8 casos). 240/240 
    (`AGENTS.md` y `CLAUDE.md`) y tener una comprobación automática en GitHub.
 
 ---
+
+- **(15 dic 2026)** Un canal de alertas que falla en silencio equivale a no tener alertas: siempre debe existir un segundo canal y un vigilante externo.
+- **(15 dic 2026)** Meta cambia la forma de los webhooks (BSUID, ecos de coexistencia). Todo mensaje no manejado debe generar alerta por un canal verificado, no solo un log.
 
 ## 9. CÓMO USAR ESTE DOCUMENTO CON OTRA IA DISTINTA A CLAUDE CODE
 1. Dale acceso al repo `lilihurt13/agente-whatsapp`
