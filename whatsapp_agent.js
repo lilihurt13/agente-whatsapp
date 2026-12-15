@@ -66,6 +66,38 @@ function esNumeroValido(n) {
   return typeof n === 'string' && /^\d{5,20}$/.test(n);
 }
 
+// 🆕 FASE 0 (15 dic 2026) — usuarios de WhatsApp con nombre de usuario.
+// Desde abril de 2026 Meta identifica a cada cliente con un BSUID
+// (Business-Scoped User ID, ej. "CO.29769647492646815"; con BSUID padre
+// "US.ENT.11815799212886844830"). Cuando el cliente activó nombre de
+// usuario y no hubo contacto por teléfono en los últimos 30 días, el
+// webhook trae `messages[].from_user_id` y `contacts[].user_id`, SIN
+// `from` ni `wa_id`. Casos reales: un cliente (comprobante de
+// anticipo sin respuesta) y una clienta (dirección de envío sin respuesta),
+// 8–14 dic 2026: Olivia los descartaba como "NO MANEJADO".
+function esBsuid(v) {
+  return typeof v === 'string' && /^[A-Z]{2}\.(?:[A-Z]{2,5}\.)?[0-9A-Za-z]{5,40}$/.test(v);
+}
+
+// Identificador de un cliente de WhatsApp: número (preferido) o BSUID.
+// Las tablas usan `numero` / `whatsapp_phone` como TEXT, así que un BSUID
+// cabe sin migración; esBsuid() permite distinguirlo donde haga falta
+// (envío, enlaces wa.me, alertas).
+function esIdentificadorWhatsapp(v) {
+  return esNumeroValido(v) || esBsuid(v);
+}
+
+// Campo de destinatario para POST /<PHONE_NUMBER_ID>/messages: `to` para
+// números y `recipient` para BSUID (documentación de Meta "Business-scoped
+// user IDs": con BSUID se omite `to`). Nunca se mandan ambos.
+function campoDestinatario(identificador) {
+  return esBsuid(identificador) ? { recipient: identificador } : { to: identificador };
+}
+
+function cuerpoMensajeWhatsapp(identificador, resto) {
+  return Object.assign({ messaging_product: 'whatsapp' }, campoDestinatario(identificador), resto);
+}
+
 // 🆕 ETAPA 1 (3 ago 2026) — jerarquía de resolución del número del
 // remitente. `message.from` es la fuente principal, pero Meta a veces lo
 // manda vacío/corrupto en el mismo payload donde `value.contacts[0].wa_id`
@@ -75,6 +107,41 @@ function esNumeroValido(n) {
 function resolverNumeroRemitente(message, contacts) {
   if (message && esNumeroValido(message.from)) return message.from;
   if (Array.isArray(contacts) && contacts[0] && esNumeroValido(contacts[0].wa_id)) return contacts[0].wa_id;
+  // 🆕 FASE 0: sin número disponible → BSUID verificado por Meta. Nunca se
+  // inventa ni se cruza por nombre: es el identificador que Meta entrega.
+  if (message && esBsuid(message.from_user_id)) return message.from_user_id;
+  if (Array.isArray(contacts) && contacts[0] && esBsuid(contacts[0].user_id)) return contacts[0].user_id;
+  return null;
+}
+
+function nombrePerfilWhatsapp(contacts) {
+  var c = Array.isArray(contacts) && contacts[0] ? contacts[0] : null;
+  if (!c || !c.profile) return null;
+  var nombre = c.profile.name ? String(c.profile.name) : '';
+  var usuario = c.profile.username ? '@' + c.profile.username : '';
+  var t = (nombre + (nombre && usuario ? ' ' : '') + (usuario ? '(' + usuario + ')' : '')).trim();
+  return t || null;
+}
+
+// Identificadores verificados por Meta que vienen en el webhook, para
+// trazabilidad (número ↔ BSUID ↔ usuario). Se guardan en lead_events; NO
+// se fusiona ningún registro automáticamente.
+function identidadWhatsapp(message, contacts) {
+  var c = Array.isArray(contacts) && contacts[0] ? contacts[0] : {};
+  var datos = {};
+  var bsuid = (message && message.from_user_id) || c.user_id;
+  if (esBsuid(bsuid)) datos.wa_user_id = bsuid;
+  var usuario = usuarioWhatsappDeContactos(contacts);
+  if (usuario) datos.wa_username = usuario;
+  return datos;
+}
+
+// Nombre de usuario de WhatsApp (si el cliente tiene), para mostrar en
+// alertas y en el panel cuando no hay número.
+function usuarioWhatsappDeContactos(contacts) {
+  if (Array.isArray(contacts) && contacts[0] && contacts[0].profile && contacts[0].profile.username) {
+    return String(contacts[0].profile.username);
+  }
   return null;
 }
 
@@ -148,13 +215,18 @@ let pool = new Pool({
 
 const conversaciones = {};
 const pausados = {};
+// 🆕 FASE 0 (15 dic): tipos de contacto y silencio — ver contactos.js
+const clasificador = require('./contactos').crearClasificador({
+  pool: { query: function() { return pool.query.apply(pool, arguments); } }, // sigue a __setPoolParaPruebas
+  log: console
+});
 const seguimientos = {};
 const notas = {};
 const ultimaActividad = {};
 const procesando = {};
 
 // 🆕 Lock síncrono contra condición de carrera (auditoría 2 ago 2026, lead
-// real Fernando Escobar: 3 mensajes en ~7s — el guard vivía dentro del
+// real (cliente A, 1 ago): 3 mensajes en ~7s — el guard vivía dentro del
 // .then() de capturarMensajeCRM(), es decir DESPUÉS de un round-trip async a
 // la BD, así que dos mensajes en ráfaga pasaban el guard a la vez: uno se
 // perdía en silencio, el otro disparaba un saludo genérico ignorando lo ya
@@ -916,6 +988,21 @@ async function inicializarBD() {
       console.log('🧹 Limpieza de arranque: LILI_NUMERO (' + LILI_NUMERO + ') removido de seguimientos y pausados, si existía');
     }
 
+    // 🆕 FASE 0 (15 dic): tipos de contacto. Los contactos protegidos
+    // (no comerciales o conversación iniciada por Lili sin delegar) se
+    // vuelven a poner en pausa en cada arranque, por si alguien los
+    // reactivó a mano desde la base de datos.
+    try {
+      await clasificador.asegurarTabla();
+      var nClasif = await clasificador.cargar();
+      Object.keys(clasificador._mapa()).forEach(function(n) {
+        if (clasificador.debeGuardarSilencio(n)) pausados[n] = true;
+      });
+      console.log('Clasificación de contactos cargada: ' + nClasif + ' contactos');
+    } catch (eClasif) {
+      console.error('Error cargando clasificación de contactos:', eClasif.message);
+    }
+
     bdLista = true;
     verificarModoCampana(); // Log en arranque para confirmar qué modo está activo
     console.log('BD lista: ' + rc.rows.length + ' conversaciones, ' + rp.rows.length + ' pausados, ' + rs.rows.length + ' seguimientos');
@@ -943,6 +1030,18 @@ function marcarPausado(numero) {
     .catch(function(e) { console.error('Error pausando ' + numero + ':', e.message); });
 }
 
+// 🆕 FASE 0 (15 dic): si el contacto es protegido (no comercial o iniciado
+// por Lili sin delegar), asegura la pausa ANTES de cualquier respuesta o
+// seguimiento automático. Devuelve true si el contacto quedó en silencio.
+function aplicarSilencioSiCorresponde(numero) {
+  if (!clasificador.debeGuardarSilencio(numero)) return false;
+  if (!pausados[numero]) {
+    marcarPausado(numero);
+    console.log('🤫 Olivia en silencio con ' + numero + ': ' + clasificador.motivoSilencio(numero));
+  }
+  return true;
+}
+
 function quitarPausado(numero) {
   delete pausados[numero];
   pool.query('DELETE FROM pausados WHERE numero = $1', [numero])
@@ -950,9 +1049,16 @@ function quitarPausado(numero) {
 }
 
 function quitarTodosPausados() {
-  Object.keys(pausados).forEach(function(n) { delete pausados[n]; });
-  pool.query('DELETE FROM pausados')
-    .catch(function(e) { console.error('Error limpiando pausados:', e.message); });
+  // 🆕 FASE 0 (15 dic): "reactivar todo" NUNCA despierta a Olivia con
+  // proveedores, contactos personales, servicios externos ni conversaciones
+  // iniciadas por Lili que ella no ha delegado.
+  var protegidos = Object.keys(pausados).filter(function(n) { return clasificador.debeGuardarSilencio(n); });
+  Object.keys(pausados).forEach(function(n) { if (protegidos.indexOf(n) === -1) delete pausados[n]; });
+  var q = protegidos.length
+    ? pool.query('DELETE FROM pausados WHERE NOT (numero = ANY($1::text[]))', [protegidos])
+    : pool.query('DELETE FROM pausados');
+  q.catch(function(e) { console.error('Error limpiando pausados:', e.message); });
+  return protegidos.length;
 }
 
 function guardarSeguimiento(numero) {
@@ -1956,16 +2062,88 @@ function notificarLili(from, motivo) {
   }
   notificacionesRecientes[clave] = ahora;
 
-  var mensaje = '🔔 LEAD NECESITA TU ATENCION\n\nNumero: ' + from + '\nSolicitud: ' + motivo + '\n\nRevisa la conversacion y responde cuando puedas 👍';
+  var mensaje = '🔔 LEAD NECESITA TU ATENCION\n\n' + etiquetaCliente(from) + '\nSolicitud: ' + motivo + '\n\nRevisa la conversacion y responde cuando puedas 👍';
 
-  axios.post(
-    'https://api.telegram.org/bot' + TELEGRAM_TOKEN + '/sendMessage',
-    { chat_id: TELEGRAM_CHAT_ID, text: mensaje }
-  ).then(function() {
-    console.log('Notificacion Telegram enviada a Lili sobre ' + from);
-  }).catch(function(error) {
-    console.error('Error notificando Telegram:', error.response ? JSON.stringify(error.response.data) : error.message);
+  enviarTelegram(mensaje).then(function(ok) {
+    if (ok) console.log('Notificacion Telegram enviada a Lili sobre ' + from);
   });
+}
+
+// 🆕 FASE 0: cómo se muestra el cliente en una alerta. Con BSUID no hay
+// número (no sirve wa.me); se indica para que Lili lo busque en el panel.
+// Panel: "+57300…" para números, "Usuario WhatsApp (CO.…)" para BSUID.
+function formatoIdentificador(identificador) {
+  return esBsuid(identificador) ? 'Usuario WhatsApp (' + identificador + ')' : '+' + identificador;
+}
+
+function etiquetaCliente(identificador) {
+  if (esBsuid(identificador)) return 'Cliente: usuario de WhatsApp SIN número visible (ID ' + identificador + '). Ábrelo en el panel.';
+  return 'Numero: ' + identificador;
+}
+
+// 🆕 FASE 0 (15 dic 2026): envío único a Telegram con diagnóstico claro.
+// Caso real: del 8 al 14 dic TODAS las alertas fallaron con 404 "Not Found"
+// (Telegram responde 404 cuando el token del bot es inválido o fue
+// revocado; un chat_id errado da 400 "chat not found"). Nadie se enteró
+// porque el único canal de aviso era el mismo Telegram roto. Ahora:
+//  - el error se clasifica y queda en `estadoAlertas` (lo lee /salud, que
+//    revisa el monitor externo);
+//  - nunca se registra el token.
+var estadoAlertas = { telegram: { ok: null, ultimoError: null, ultimoErrorEn: null, ultimoOkEn: null, fallosSeguidos: 0 } };
+
+function diagnosticarErrorTelegram(error) {
+  var data = error && error.response && error.response.data;
+  var codigo = data && data.error_code;
+  if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) return 'Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID en las variables';
+  if (codigo === 404 || codigo === 401) return 'Token del bot inválido o revocado (' + codigo + '): generar uno nuevo en @BotFather';
+  if (codigo === 400 && data.description && /chat not found/i.test(data.description)) return 'TELEGRAM_CHAT_ID incorrecto o Lili no ha escrito /start al bot';
+  if (codigo === 403) return 'El bot fue bloqueado o sacado del chat (403)';
+  if (codigo === 429) return 'Telegram limitó los envíos (429)';
+  return 'Error de red o desconocido: ' + (data ? JSON.stringify(data).slice(0, 200) : (error && error.message));
+}
+
+function enviarTelegram(texto) {
+  if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) {
+    var motivo = diagnosticarErrorTelegram(null);
+    estadoAlertas.telegram = Object.assign(estadoAlertas.telegram, { ok: false, ultimoError: motivo, ultimoErrorEn: new Date().toISOString(), fallosSeguidos: estadoAlertas.telegram.fallosSeguidos + 1 });
+    console.error('Error notificando Telegram: ' + motivo);
+    return Promise.resolve(false);
+  }
+  return axios.post(
+    'https://api.telegram.org/bot' + TELEGRAM_TOKEN + '/sendMessage',
+    { chat_id: TELEGRAM_CHAT_ID, text: texto }
+  ).then(function() {
+    estadoAlertas.telegram = Object.assign(estadoAlertas.telegram, { ok: true, ultimoOkEn: new Date().toISOString(), fallosSeguidos: 0 });
+    return true;
+  }).catch(function(error) {
+    var motivo = diagnosticarErrorTelegram(error);
+    estadoAlertas.telegram = Object.assign(estadoAlertas.telegram, { ok: false, ultimoError: motivo, ultimoErrorEn: new Date().toISOString(), fallosSeguidos: estadoAlertas.telegram.fallosSeguidos + 1 });
+    console.error('Error notificando Telegram: ' + motivo);
+    return false;
+  });
+}
+
+// Verificación sin enviar mensajes (getMe): se usa al arrancar y desde la
+// supervisión para saber si el canal de alertas sirve ANTES de necesitarlo.
+function verificarTelegram() {
+  if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) {
+    estadoAlertas.telegram.ok = false;
+    estadoAlertas.telegram.ultimoError = diagnosticarErrorTelegram(null);
+    return Promise.resolve(false);
+  }
+  return axios.get('https://api.telegram.org/bot' + TELEGRAM_TOKEN + '/getMe', { timeout: 10000 })
+    .then(function() {
+      estadoAlertas.telegram.ok = true;
+      estadoAlertas.telegram.ultimoOkEn = new Date().toISOString();
+      return true;
+    })
+    .catch(function(error) {
+      estadoAlertas.telegram.ok = false;
+      estadoAlertas.telegram.ultimoError = diagnosticarErrorTelegram(error);
+      estadoAlertas.telegram.ultimoErrorEn = new Date().toISOString();
+      console.error('⚠️ Telegram no está operativo: ' + estadoAlertas.telegram.ultimoError);
+      return false;
+    });
 }
 
 app.get('/control', function(req, res) {
@@ -1974,13 +2152,47 @@ app.get('/control', function(req, res) {
   var numero = req.query.numero;
   if (!tokenValido(token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
   if (numero) numero = numero.replace(/[+\s-]/g, '');
-  if (numero && !esNumeroValido(numero)) return res.status(400).send('Numero invalido');
+  if (numero && !esIdentificadorWhatsapp(numero)) return res.status(400).send('Numero invalido');
   if (cmd === 'pausatodo') { pausadoTodo = true; guardarPausadoTodo(); return res.send('PAUSADO TODO ✅'); }
-  if (cmd === 'todo') { pausadoTodo = false; guardarPausadoTodo(); quitarTodosPausados(); return res.send('REACTIVADO TODO ✅ (incluye números individuales)'); }
+  if (cmd === 'todo') {
+    pausadoTodo = false; guardarPausadoTodo();
+    var nProtegidos = quitarTodosPausados();
+    return res.send('REACTIVADO TODO ✅ (incluye números individuales)' + (nProtegidos ? ' — ' + nProtegidos + ' contacto(s) siguen en silencio: no comerciales o iniciados por ti sin delegar' : ''));
+  }
   if (cmd === 'resumir') { pausadoTodo = false; guardarPausadoTodo(); return res.send('PAUSA GLOBAL QUITADA ✅ — números individuales siguen pausados'); }
   if (cmd === 'pausa' && numero) { marcarPausado(numero); return res.send('PAUSADO ✅ ' + numero); }
-  if (cmd === 'reanudar' && numero) { quitarPausado(numero); return res.send('REACTIVADO ✅ ' + numero); }
-  if (cmd === 'estado') return res.json({ pausadoTodo: pausadoTodo, numerosPausados: Object.keys(pausados), seguimientos: seguimientos });
+  if (cmd === 'reanudar' && numero) {
+    // 🆕 FASE 0 (15 dic): un contacto no comercial no se reactiva; una
+    // conversación iniciada por Lili se reactiva solo como delegación.
+    var clasifR = clasificador.obtener(numero);
+    if (clasifR && clasificador.TIPOS[clasifR.tipo] && ['potencial', 'cliente'].indexOf(clasifR.tipo) === -1) {
+      return res.status(409).send('NO REACTIVADO ⛔ ' + numero + ' es ' + clasificador.TIPOS[clasifR.tipo] + '. Si sí es cliente: cmd=tipo&tipo=potencial (o cliente) y luego cmd=delegar.');
+    }
+    if (clasifR && clasifR.iniciadaPorLili && !clasifR.delegada) {
+      return clasificador.delegar(numero).then(function() {
+        quitarPausado(numero);
+        res.send('DELEGADO A OLIVIA ✅ ' + numero + ' (la conversación la habías iniciado tú)');
+      });
+    }
+    quitarPausado(numero);
+    return res.send('REACTIVADO ✅ ' + numero);
+  }
+  if (cmd === 'delegar' && numero) {
+    return clasificador.delegar(numero).then(function() {
+      quitarPausado(numero);
+      res.send('DELEGADO A OLIVIA ✅ ' + numero);
+    }).catch(function(e) { res.status(409).send('NO DELEGADO ⛔ ' + e.message); });
+  }
+  if (cmd === 'tipo' && numero) {
+    return clasificador.clasificar(numero, req.query.tipo).then(function(t) {
+      if (clasificador.debeGuardarSilencio(numero)) marcarPausado(numero);
+      var msj = 'CLASIFICADO ✅ ' + numero + ' → ' + clasificador.TIPOS[t];
+      if (clasificador.debeGuardarSilencio(numero)) msj += ' — Olivia en silencio (' + clasificador.motivoSilencio(numero) + ')';
+      else if (pausados[numero]) msj += ' — sigue en pausa; usa cmd=delegar para que Olivia lo atienda';
+      res.send(msj);
+    }).catch(function(e) { res.status(400).send('NO CLASIFICADO ⛔ ' + e.message); });
+  }
+  if (cmd === 'estado') return res.json({ pausadoTodo: pausadoTodo, numerosPausados: Object.keys(pausados), seguimientos: seguimientos, clasificacion: clasificador._mapa(), reglasReactivacionAprobadas: clasificador.reglasReactivacion() });
   if (cmd === 'cerrado_venta' && numero) {
     marcarPausado(numero);
     seguimientos[numero] = { estado: 'cerrado_venta', timestamp: Date.now(), intentos: 0 };
@@ -2027,8 +2239,18 @@ app.get('/modo-campana', function(req, res) {
 app.get('/exportar-leads', async function(req, res) {
   if (!tokenValido(req.query.token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
 
-  var EXCLUIDOS = ['573008654336', '573334318777'];
+  // 🆕 FASE 0 (15 dic): sin números personales en el código (repo
+  // público). Se excluyen el número del negocio, LILI_NUMERO, los de
+  // EXPORTAR_EXCLUIR (lista separada por comas en Railway) y todo contacto
+  // clasificado como no comercial.
+  var EXCLUIDOS = ['573334318777'].concat(
+    String(process.env.EXPORTAR_EXCLUIR || '').split(',').map(function(x) { return x.replace(/[^0-9]/g, ''); }).filter(Boolean)
+  );
   if (LILI_NUMERO) EXCLUIDOS.push(LILI_NUMERO);
+  Object.keys(clasificador._mapa()).forEach(function(n) {
+    var c = clasificador.obtener(n);
+    if (c && ['potencial', 'cliente'].indexOf(c.tipo) === -1) EXCLUIDOS.push(n);
+  });
 
   try {
     var result = await pool.query('SELECT DISTINCT numero FROM conversaciones');
@@ -2179,13 +2401,13 @@ app.get('/panel', function(req, res) {
     var h = conCheckbox ? '<div class="lead lead-frio">' : ('<a class="lead" href="/panel/chat?token=' + CONTROL_TOKEN + '&numero=' + encodeURIComponent(n) + '">');
     if (conCheckbox) {
       h += '<label class="check-wrap"><input type="checkbox" class="chk-frio" value="' + escapeHtml(n) + '">';
-      h += '<span><div class="num">+' + escapeHtml(n) + '</div>';
+      h += '<span><div class="num">' + escapeHtml(formatoIdentificador(n)) + '</div>';
       h += '<div class="est">' + estadoLegible(n) + ' · ' + dias + ' días sin actividad</div>';
       if (notas[n]) h += '<div class="nota-prev">📝 ' + escapeHtml(notas[n]) + '</div>';
       h += '</span></label>';
       h += '<a class="ver-chat" href="/panel/chat?token=' + CONTROL_TOKEN + '&numero=' + encodeURIComponent(n) + '">Ver chat →</a>';
     } else {
-      h += '<div class="num">+' + escapeHtml(n) + '</div>';
+      h += '<div class="num">' + escapeHtml(formatoIdentificador(n)) + '</div>';
       h += '<div class="est">' + estadoLegible(n) + '</div>';
       if (notas[n]) h += '<div class="nota-prev">📝 ' + escapeHtml(notas[n]) + '</div>';
     }
@@ -2300,11 +2522,11 @@ app.get('/panel/chat', function(req, res) {
   if (!tokenValido(req.query.token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
   var numero = req.query.numero;
   if (numero) numero = numero.replace(/[+\s-]/g, '');
-  if (!esNumeroValido(numero)) return res.status(400).send('Numero invalido');
+  if (!esIdentificadorWhatsapp(numero)) return res.status(400).send('Numero invalido');
   var conv = conversaciones[numero] || [];
 
   var html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">';
-  html += '<title>+' + escapeHtml(numero) + '</title><style>';
+  html += '<title>' + escapeHtml(formatoIdentificador(numero)) + '</title><style>';
   html += 'body{font-family:-apple-system,sans-serif;background:#e5ddd5;margin:0;padding:0;color:#3a342e}';
   html += '.top{background:#3a342e;color:#fff;padding:14px 16px;position:sticky;top:0}';
   html += '.top a{display:inline-block;color:#fff;background:rgba(255,255,255,.15);text-decoration:none;font-size:15px;padding:8px 14px;border-radius:8px;margin-bottom:10px}';
@@ -2345,7 +2567,7 @@ app.get('/panel/chat', function(req, res) {
   html += '.aviso-manual{background:#fff6d9;color:#6b5a1e;font-size:12px;padding:8px 12px;text-align:center;border-bottom:1px solid #e8dca0}';
   html += '</style></head><body>';
   html += '<div class="top"><a href="/panel?token=' + CONTROL_TOKEN + '">← Volver a leads</a>';
-  html += '<div class="n">+' + escapeHtml(numero) + '</div>';
+  html += '<div class="n">' + escapeHtml(formatoIdentificador(numero)) + '</div>';
   html += '<div class="est">' + estadoLegible(numero) + '</div></div>';
   html += '<div class="aviso-manual">Para que Olivia conserve el contexto completo, responde desde este panel o registra aquí la respuesta enviada por WhatsApp Business.</div>';
   html += '<div class="wrap">';
@@ -2494,7 +2716,7 @@ app.post('/panel/enviar', function(req, res) {
   if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   var texto = req.body.texto || '';
-  if (!esNumeroValido(numero) || !texto) return res.json({ ok: false });
+  if (!esIdentificadorWhatsapp(numero) || !texto) return res.json({ ok: false });
 
   marcarPausado(numero);
   agregarMensaje(numero, 'assistant', texto);
@@ -2512,7 +2734,7 @@ app.post('/panel/enviar', function(req, res) {
 app.post('/panel/enviar-archivo', upload.single('archivo'), function(req, res) {
   if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
-  if (!esNumeroValido(numero)) return res.json({ ok: false });
+  if (!esIdentificadorWhatsapp(numero)) return res.json({ ok: false });
   if (!req.file) return res.json({ ok: false, error: 'No se recibió ningún archivo' });
 
   var tipo = req.body.tipo === 'audio' ? 'audio' : 'imagen';
@@ -2543,7 +2765,7 @@ app.post('/panel/marcar', function(req, res) {
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   var estado = req.body.estado || '';
   var estadosValidos = ['esperando_info', 'esperando_decision', 'cotizacion_enviada'];
-  if (!esNumeroValido(numero) || estadosValidos.indexOf(estado) === -1) return res.json({ ok: false });
+  if (!esIdentificadorWhatsapp(numero) || estadosValidos.indexOf(estado) === -1) return res.json({ ok: false });
 
   seguimientos[numero] = { estado: estado, timestamp: Date.now(), intentos: 0 };
   guardarSeguimiento(numero);
@@ -2563,7 +2785,7 @@ app.post('/panel/marcar', function(req, res) {
 app.post('/panel/enviar-plantilla', function(req, res) {
   if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
-  if (!esNumeroValido(numero)) return res.json({ ok: false });
+  if (!esIdentificadorWhatsapp(numero)) return res.json({ ok: false });
 
   enviarPlantilla(numero, 'seguimiento_repisa', 'es_CO').then(function() {
     marcarPausado(numero);
@@ -2580,7 +2802,7 @@ app.post('/panel/enviar-plantilla', function(req, res) {
 app.post('/panel/nota', function(req, res) {
   if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
-  if (!esNumeroValido(numero)) return res.json({ ok: false });
+  if (!esIdentificadorWhatsapp(numero)) return res.json({ ok: false });
   var nota = (req.body.nota || '').slice(0, 1000);
   if (nota.trim() === '') { delete notas[numero]; } else { notas[numero] = nota; }
   guardarNota(numero);
@@ -2596,7 +2818,7 @@ app.post('/panel/nota', function(req, res) {
 app.post('/panel/reabrir', function(req, res) {
   if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
-  if (!esNumeroValido(numero)) return res.json({ ok: false });
+  if (!esIdentificadorWhatsapp(numero)) return res.json({ ok: false });
 
   // Borrar el estado de cerrado y pausar para que quede en "Atendiendo yo"
   borrarSeguimiento(numero);
@@ -2608,7 +2830,7 @@ app.post('/panel/reabrir', function(req, res) {
 app.post('/panel/borrar-historial', function(req, res) {
   if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
-  if (!esNumeroValido(numero)) return res.json({ ok: false });
+  if (!esIdentificadorWhatsapp(numero)) return res.json({ ok: false });
 
   borrarHistorialCompleto(numero).then(function() {
     console.log('Historial borrado completamente para ' + numero);
@@ -2625,7 +2847,7 @@ app.post('/panel/reactivar-tanda', function(req, res) {
 
   var numerosLimpios = numeros
     .map(function(n) { return String(n).replace(/[+\s-]/g, ''); })
-    .filter(esNumeroValido);
+    .filter(esIdentificadorWhatsapp);
 
   if (numerosLimpios.length === 0) return res.json({ ok: false });
 
@@ -2849,6 +3071,42 @@ function actualizarTimestampLead(leadId, columna) {
 // nuevo falle. Se devuelve duplicado:false, error:true para que el
 // llamador trate el mensaje como nuevo y continúe como hoy.
 // ═══════════════════════════════════════════════════════════════════════════
+// Mensaje escrito por Lili a un cliente (eco saliente). Se guarda en el CRM
+// como LILI y la conversación queda en pausa para que Olivia no se meta.
+// 🆕 FASE 0: usado también por los ecos de la app WhatsApp Business
+// (coexistencia, campo `smb_message_echoes` → value.message_echoes).
+function registrarMensajeDeLili(leadNumero, message, via) {
+  capturarMensajeCRM(leadNumero, {
+    whatsappMessageId: message.id,
+    direction: 'OUTBOUND',
+    senderType: 'LILI',
+    messageType: message.type || 'text',
+    textContent: message.text ? message.text.body : null,
+    rawPayload: message,
+    occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date(),
+    metadataExtra: { via: via || 'whatsapp_webhook_outbound' }
+  }).then(function(resultadoCRM) {
+    if (resultadoCRM.duplicado) return; // ya procesado — no repetir pausa/seguimiento
+
+    // 🆕 FASE 0 (15 dic): si este contacto NUNCA le había escrito al
+    // negocio, la conversación la inició Lili → Olivia queda en silencio
+    // hasta que Lili la delegue (no basta con "reanudar todo").
+    var leadPrevio = resultadoCRM.lead;
+    var historialLegacyDelCliente = (conversaciones[leadNumero] || []).some(function(m) { return m && m.role === 'user'; });
+    if (leadPrevio && !leadPrevio.last_customer_message_at && !historialLegacyDelCliente) {
+      clasificador.registrarInicioLili(leadNumero);
+    }
+    marcarPausado(leadNumero);
+    console.log('Lili escribió a ' + leadNumero + ' — número pausado automáticamente');
+    if (message.text) agregarMensaje(leadNumero, 'assistant', message.text.body);
+    var estadoDetectado = message.text ? detectarEstadoPorMensajeLili(message.text.body) : null;
+    if (estadoDetectado) {
+      activarSeguimiento(leadNumero, estadoDetectado, resultadoCRM.lead ? resultadoCRM.lead.product : null);
+      console.log('Estado seguimiento activado para ' + leadNumero + ': ' + estadoDetectado);
+    }
+  });
+}
+
 function capturarMensajeCRM(numero, opts) {
   return obtenerOCrearLead(numero).then(function(resultado) {
     var lead = resultado.lead;
@@ -2877,6 +3135,13 @@ function capturarMensajeCRM(numero, opts) {
         metadata: metadataEvento
       });
       actualizarTimestampLead(lead.id, opts.direction === 'INBOUND' ? 'last_customer_message_at' : 'last_business_message_at');
+      // 🆕 FASE 0: nombre de perfil de WhatsApp (solo si el lead aún no tiene
+      // nombre; nunca sobrescribe uno puesto a mano). Sirve para que las
+      // alertas digan quién es, sobre todo con clientes sin número visible.
+      if (opts.direction === 'INBOUND' && opts.nombrePerfil && !lead.display_name) {
+        pool.query('UPDATE leads SET display_name = $2 WHERE id = $1 AND display_name IS NULL', [lead.id, String(opts.nombrePerfil).slice(0, 120)])
+          .catch(function(e) { console.error('Error guardando nombre de perfil del lead ' + lead.id + ':', e.message); });
+      }
       return { duplicado: false, lead: lead, mensajeId: mensajeId, error: false };
     });
   }).catch(function(e) {
@@ -3389,7 +3654,7 @@ function formatearContextoReferral(referralData, producto) {
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 🐛 FIX (26 jul) — condición de carrera confirmada con el lead real
-// 573138910346 (id=11): capturarReferral() escribe referral_data a la BD
+// 573000000902 (id=11): capturarReferral() escribe referral_data a la BD
 // de forma async/fire-and-forget y NUNCA muta el objeto `lead` en memoria.
 // Cuando el referral llega en el MISMO mensaje que crea el lead (el caso
 // típico de Click-to-WhatsApp), `resultadoCRM.lead.referral_data` en el
@@ -3436,7 +3701,9 @@ app.post('/webhook', function(req, res) {
     // (sección 12 del prompt). Sanitizado: solo el tipo de objeto y, si viene,
     // el message_id — nunca el cuerpo completo del payload (podría incluir
     // texto del cliente o datos de formulario).
+    var campoCambio = entry[0].changes[0].field || null;
     console.log('📩 Webhook recibido — object=' + (req.body.object || 'desconocido') +
+      (campoCambio ? ', field=' + campoCambio : '') +
       (value.messages && value.messages[0] ? ', message_id=' + value.messages[0].id : '') +
       (value.leadgen_id ? ', leadgen_id=' + value.leadgen_id : ''));
 
@@ -3460,10 +3727,30 @@ app.post('/webhook', function(req, res) {
     // Si un mensaje falla, lo registramos en consola Y le avisamos a Lili
     // por Telegram/WhatsApp, porque hasta ahora ese fallo quedaba invisible
     // — el panel decía "enviado" pero el lead nunca lo recibía.
+    // 🆕 FASE 0 (15 dic 2026) — ecos de la app WhatsApp Business
+    // (coexistencia). Cuando Lili escribe desde la app, Meta manda
+    // `smb_message_echoes` con value.message_echoes[] (from = número del
+    // negocio, to = cliente o to_user_id = BSUID). Antes se ignoraban: Olivia
+    // no se enteraba de que Lili había escrito y respondía como si fuera un
+    // cliente nuevo (caso real 10 dic 2026: 3 servicios médicos a los que
+    // Lili escribió recibieron respuestas automáticas de Olivia).
+    if (Array.isArray(value.message_echoes)) {
+      value.message_echoes.forEach(function(eco) {
+        var destino = (esNumeroValido(eco.to) ? eco.to : null) || (esBsuid(eco.to_user_id) ? eco.to_user_id : null);
+        if (!destino) {
+          console.error('⚠️ Eco de la app sin destinatario reconocible, message_id=' + (eco.id || 'desconocido'));
+          return;
+        }
+        console.log('📱 Lili escribió desde la app WhatsApp Business a ' + destino + ' (type=' + (eco.type || 'desconocido') + ')');
+        registrarMensajeDeLili(destino, eco, 'whatsapp_business_app_echo');
+      });
+      return;
+    }
+
     if (value.statuses) {
       value.statuses.forEach(function(st) {
         if (st.status === 'failed') {
-          var numeroFallido = st.recipient_id || 'desconocido';
+          var numeroFallido = st.recipient_id || st.recipient_user_id || 'desconocido';
           var razonFallo = (st.errors && st.errors[0] && st.errors[0].title) || 'razón desconocida';
           console.error('⚠️ MENSAJE FALLÓ a ' + numeroFallido + ': ' + razonFallo);
           notificarLili(numeroFallido, 'Un mensaje NO se pudo entregar (' + razonFallo + '). Revisa este lead — puede que la ventana de 24h esté vencida o haya otro problema.');
@@ -3493,29 +3780,9 @@ app.post('/webhook', function(req, res) {
       var tipoDeMensajeManejado = tipoDeMensajeEsManejado(message, esSaliente, numeroResuelto);
 
       if (esSaliente && message.type === 'text') {
-        var leadNumero = message.to || null;
-        if (leadNumero && esNumeroValido(leadNumero)) {
-          capturarMensajeCRM(leadNumero, {
-            whatsappMessageId: message.id,
-            direction: 'OUTBOUND',
-            senderType: 'LILI',
-            messageType: 'text',
-            textContent: message.text.body,
-            rawPayload: message,
-            occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date(),
-            metadataExtra: { via: 'whatsapp_webhook_outbound' }
-          }).then(function(resultadoCRM) {
-            if (resultadoCRM.duplicado) return; // ya procesado — no repetir pausa/seguimiento
-
-            marcarPausado(leadNumero);
-            console.log('Lili escribió a ' + leadNumero + ' — número pausado automáticamente');
-            agregarMensaje(leadNumero, 'assistant', message.text.body);
-            var estadoDetectado = detectarEstadoPorMensajeLili(message.text.body);
-            if (estadoDetectado) {
-              activarSeguimiento(leadNumero, estadoDetectado, resultadoCRM.lead ? resultadoCRM.lead.product : null);
-              console.log('Estado seguimiento activado para ' + leadNumero + ': ' + estadoDetectado);
-            }
-          });
+        var leadNumero = (esNumeroValido(message.to) ? message.to : null) || (esBsuid(message.to_user_id) ? message.to_user_id : null);
+        if (leadNumero && esIdentificadorWhatsapp(leadNumero)) {
+          registrarMensajeDeLili(leadNumero, message, 'whatsapp_webhook_outbound');
         }
         return;
       }
@@ -3544,7 +3811,9 @@ app.post('/webhook', function(req, res) {
           messageType: 'text',
           textContent: texto,
           rawPayload: message,
-          occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date()
+          occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date(),
+          metadataExtra: identidadWhatsapp(message, value.contacts),
+          nombrePerfil: nombrePerfilWhatsapp(value.contacts)
         }).then(function(resultadoCRM) {
           // Idempotencia real: si whatsapp_message_id ya existía en `messages`,
           // es un reintento/duplicado del webhook de Meta — no se vuelve a
@@ -3560,6 +3829,7 @@ app.post('/webhook', function(req, res) {
           console.log('Mensaje de ' + from + ' (message_id=' + message.id + '): ' + texto);
           agregarMensaje(from, 'user', texto);
           cancelarSeguimiento(from);
+          aplicarSilencioSiCorresponde(from);
 
           if (leadPrometioInfo(texto) && !pausados[from]) {
             setTimeout(function() {
@@ -3619,7 +3889,9 @@ app.post('/webhook', function(req, res) {
           textContent: textoMedia,
           mediaId: mediaId || null,
           rawPayload: message,
-          occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date()
+          occurredAt: message.timestamp ? new Date(Number(message.timestamp) * 1000) : new Date(),
+          metadataExtra: identidadWhatsapp(message, value.contacts),
+          nombrePerfil: nombrePerfilWhatsapp(value.contacts)
         }).then(function(resultadoCRM) {
           // Mismo criterio de idempotencia que el mensaje de texto: si ya
           // existía el whatsapp_message_id, no se repite descarga, IA, ni envío.
@@ -3631,6 +3903,7 @@ app.post('/webhook', function(req, res) {
 
           console.log('Mensaje tipo ' + message.type + ' de ' + fromMedia + ' (message_id=' + message.id + ') — descargando y respondiendo');
 
+          aplicarSilencioSiCorresponde(fromMedia);
           if (pausadoTodo || pausados[fromMedia]) {
             liberarLockSiLoReclamamos(fromMedia, yaHabiaMensajeEnProcesoMedia);
             return;
@@ -4486,9 +4759,10 @@ function subirACloudinary(buffer, mimetype, esVideo) {
 function enviarAudio(to, urlAudio) {
   return axios.post(
     'https://graph.facebook.com/v25.0/' + PHONE_NUMBER_ID + '/messages',
-    { messaging_product: 'whatsapp', to: to, type: 'audio', audio: { link: urlAudio } },
+    cuerpoMensajeWhatsapp(to, { type: 'audio', audio: { link: urlAudio } }),
     { headers: { 'Authorization': 'Bearer ' + META_API_TOKEN, 'Content-Type': 'application/json' } }
   ).then(function() {
+    marcarRespuestaNegocio(to);
     console.log('Audio enviado a ' + to);
   }).catch(function(error) {
     console.error('Error audio:', error.response ? JSON.stringify(error.response.data) : error.message);
@@ -4497,18 +4771,17 @@ function enviarAudio(to, urlAudio) {
 // ─── FIN SUBIDA DE ARCHIVOS ─────────────────────────────────────────────────
 
 function enviarImagen(to, urlFoto, caption) {
-  var body = {
-    messaging_product: 'whatsapp',
-    to: to,
+  var body = cuerpoMensajeWhatsapp(to, {
     type: 'image',
     image: { link: urlFoto }
-  };
+  });
   if (caption) body.image.caption = caption;
   return axios.post(
     'https://graph.facebook.com/v25.0/' + PHONE_NUMBER_ID + '/messages',
     body,
     { headers: { 'Authorization': 'Bearer ' + META_API_TOKEN, 'Content-Type': 'application/json' } }
   ).then(function() {
+    marcarRespuestaNegocio(to);
     console.log('Imagen enviada a ' + to + ': ' + urlFoto);
   }).catch(function(error) {
     console.error('Error imagen:', error.response ? JSON.stringify(error.response.data) : error.message);
@@ -4590,29 +4863,93 @@ function descargarMediaDeMetaYSubir(mediaId, esVideo) {
 function enviarPlantilla(to, nombrePlantilla, codigoIdioma) {
   return axios.post(
     'https://graph.facebook.com/v25.0/' + PHONE_NUMBER_ID + '/messages',
-    {
-      messaging_product: 'whatsapp',
-      to: to,
+    cuerpoMensajeWhatsapp(to, {
       type: 'template',
       template: { name: nombrePlantilla, language: { code: codigoIdioma || 'es' } }
-    },
+    }),
     { headers: { 'Authorization': 'Bearer ' + META_API_TOKEN, 'Content-Type': 'application/json' } }
   ).then(function() {
+    marcarRespuestaNegocio(to);
     console.log('Plantilla "' + nombrePlantilla + '" enviada a ' + to);
   }).catch(function(error) {
     console.error('Error enviando plantilla:', error.response ? JSON.stringify(error.response.data) : error.message);
   });
 }
 
+// 🆕 FASE 0: las respuestas de Olivia no quedaban registradas en `leads`
+// (solo las de Lili), así que era imposible saber si un cliente seguía
+// esperando. Se marca la hora de toda respuesta del negocio que Meta
+// aceptó; la supervisión compara contra last_customer_message_at.
+function marcarRespuestaNegocio(identificador) {
+  if (!identificador || !bdLista) return Promise.resolve();
+  return pool.query(
+    'UPDATE leads SET last_business_message_at = NOW(), updated_at = NOW() WHERE whatsapp_phone = $1',
+    [identificador]
+  ).catch(function(e) { console.error('Error marcando respuesta a ' + identificador + ':', e.message); });
+}
+
+// Fecha de la última copia de seguridad de la base de datos.
+// 🆕 FASE 0 (15 dic): el plan Hobby de Railway no permite copias
+// programadas del volumen, así que la copia la hace el servicio cron
+// "copia-diaria-bd" (pg_dump → almacenamiento privado "copias-bd") y, al
+// terminar bien, deja una fila en `copias_registro`. Este check lee esa
+// tabla: no necesita credenciales extra. Si la tabla aún no existe
+// (antes de la primera copia), cuenta como "ninguna copia".
+function ultimaCopiaRegistrada() {
+  return pool.query('SELECT MAX(creado_en) AS ultima FROM copias_registro').then(function(r) {
+    return r.rows[0] && r.rows[0].ultima ? new Date(r.rows[0].ultima) : null;
+  }).catch(function(e) {
+    if (/copias_registro/.test(e.message) && /does not exist|no existe/.test(e.message)) return null;
+    throw e;
+  });
+}
+
+var supervisor = require('./supervision').crearSupervisor({
+  pool: pool,
+  http: axios,
+  env: process.env,
+  enviarTelegram: enviarTelegram,
+  verificarTelegram: verificarTelegram,
+  estadoAlertas: estadoAlertas,
+  ultimaCopiaDeSeguridad: ultimaCopiaRegistrada
+});
+
+// /salud: público, sin datos de clientes. 200 si todo bien, 503 si hay
+// algún componente en error o la supervisión dejó de correr. Lo consulta
+// el monitor externo.
+app.get('/salud', function(req, res) {
+  var r = supervisor.resumen();
+  r.bd = bdLista ? 'ok' : 'iniciando';
+  res.status(r.status === 'error' ? 503 : 200).json(r);
+});
+
+// Detalle (con token): qué revisó, cuándo, y alertas abiertas.
+app.get('/supervision', function(req, res) {
+  if (!tokenValido(req.query.token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
+  pool.query('SELECT clave, tipo, detalle, primera_vez, ultimo_aviso, avisos FROM supervision_alertas WHERE resuelta_en IS NULL ORDER BY ultimo_aviso DESC LIMIT 100')
+    .then(function(r) { res.json({ ultimaRevision: supervisor.detalle(), alertasAbiertas: r.rows }); })
+    .catch(function(e) { res.status(500).json({ error: e.message }); });
+});
+
+// Marcar una alerta como atendida (deja de recordarse).
+app.get('/supervision/resolver', function(req, res) {
+  if (!tokenValido(req.query.token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
+  if (!req.query.clave) return res.status(400).send('Falta clave');
+  supervisor.resolver(String(req.query.clave), true)
+    .then(function(c) { res.json({ ok: true, resueltas: c }); })
+    .catch(function(e) { res.status(500).json({ error: e.message }); });
+});
+
 function enviarMensaje(to, texto) {
   return axios.post(
     'https://graph.facebook.com/v25.0/' + PHONE_NUMBER_ID + '/messages',
-    { messaging_product: 'whatsapp', to: to, type: 'text', text: { body: texto } },
+    cuerpoMensajeWhatsapp(to, { type: 'text', text: { body: texto } }),
     { headers: { 'Authorization': 'Bearer ' + META_API_TOKEN, 'Content-Type': 'application/json' } }
   ).then(function() {
+    marcarRespuestaNegocio(to);
     console.log('Mensaje enviado a ' + to);
   }).catch(function(error) {
-    console.error('Error mensaje:', error.message);
+    console.error('Error mensaje:', error.response ? JSON.stringify(error.response.data) : error.message);
   });
 }
 
@@ -4629,11 +4966,25 @@ if (require.main === module) {
     // 🆕 ETAPA 0: sin await a propósito — un fallo o demora en Graph API
     // nunca debe retrasar ni bloquear app.listen() ni el resto del servidor.
     obtenerPageAccessToken();
+    // 🆕 FASE 0: verificar el canal de alertas y arrancar la supervisión.
+    // Si algo de esto falla, Olivia sigue atendiendo igual.
+    verificarTelegram();
+    supervisor.iniciar().catch(function(e) { console.error('No se pudo iniciar la supervisión: ' + e.message); });
     app.listen(PORT, function() {
       console.log('Agente Lili V10 (PostgreSQL) en puerto ' + PORT);
       console.log('🔎 Verificación LILI_NUMERO: "' + LILI_NUMERO + '" (longitud: ' + (LILI_NUMERO ? LILI_NUMERO.length : 0) + ' caracteres) — compara esto con tu número real, sin +, sin espacios');
       console.log('🚩 COTIZADOR_REPISAS_V2_ENABLED = "' + process.env.COTIZADOR_REPISAS_V2_ENABLED + '" (tipo: ' + typeof process.env.COTIZADOR_REPISAS_V2_ENABLED + ', longitud: ' + (process.env.COTIZADOR_REPISAS_V2_ENABLED ? process.env.COTIZADOR_REPISAS_V2_ENABLED.length : 0) + ') — cotizadorRepisasV2Habilitado() = ' + cotizadorRepisasV2Habilitado());
     });
+  });
+}
+
+// 🆕 FASE 0: errores no controlados. Antes solo quedaban en el log de
+// Railway (7 días). Ahora también avisan a Lili (con deduplicación).
+if (require.main === module) {
+  process.on('unhandledRejection', function(motivo) {
+    var texto = String(motivo && motivo.message || motivo).slice(0, 200);
+    console.error('❌ unhandledRejection: ' + texto);
+    supervisor.alertar('proceso:rechazo:' + texto.slice(0, 60), 'proceso', '⚠️ Error interno no controlado en Olivia: ' + texto).catch(function() {});
   });
 }
 
@@ -4645,13 +4996,31 @@ if (require.main === module) {
 app.inicializarBD = inicializarBD;
 app.pool = pool;
 app.conversaciones = conversaciones;
-app.pausados = pausados;
 app.procesando = procesando;
 app.seguimientos = seguimientos;
 app.agregarMensaje = agregarMensaje;
 app.obtenerOCrearLead = obtenerOCrearLead;
 app.tipoDeMensajeEsManejado = tipoDeMensajeEsManejado;
 app.resolverNumeroRemitente = resolverNumeroRemitente;
+app.esBsuid = esBsuid;
+app.esIdentificadorWhatsapp = esIdentificadorWhatsapp;
+app.campoDestinatario = campoDestinatario;
+app.cuerpoMensajeWhatsapp = cuerpoMensajeWhatsapp;
+app.identidadWhatsapp = identidadWhatsapp;
+app.nombrePerfilWhatsapp = nombrePerfilWhatsapp;
+app.registrarMensajeDeLili = registrarMensajeDeLili;
+app.etiquetaCliente = etiquetaCliente;
+app.diagnosticarErrorTelegram = diagnosticarErrorTelegram;
+app.enviarTelegram = enviarTelegram;
+app.verificarTelegram = verificarTelegram;
+app.estadoAlertas = estadoAlertas;
+app.supervisor = supervisor;
+app.clasificador = clasificador;
+app.aplicarSilencioSiCorresponde = aplicarSilencioSiCorresponde;
+app.quitarTodosPausados = quitarTodosPausados;
+app.pausados = pausados;
+app.marcarRespuestaNegocio = marcarRespuestaNegocio;
+app.ultimaCopiaRegistrada = ultimaCopiaRegistrada;
 app.sanitizarPayloadWebhook = sanitizarPayloadWebhook;
 app.reclamarLockProcesando = reclamarLockProcesando;
 app.getMensajeSeguimiento = getMensajeSeguimiento;

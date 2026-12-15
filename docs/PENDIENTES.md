@@ -1,5 +1,21 @@
 # Pendientes — no urgentes, revisar en sesión futura
 
+## ABIERTO — Fase 0 (15 dic 2026): desplegar con autorización de Lili
+
+Ver `docs/FASE_0_RECUPERACION_Y_SUPERVISION.md`. Pendiente fuera del código:
+1. Nuevo token de bot de Telegram (revocar el anterior) y verificar `TELEGRAM_CHAT_ID`.
+2. Rotar `WEBHOOK_VERIFY_TOKEN` (el valor antiguo está en el historial público) y volver privado el repositorio.
+3. Agregar `META_APP_ID`; renovar `PAGE_ACCESS_TOKEN` (vencido ~2 oct 2026).
+4. Crear cuentas/verificaciones en Healthchecks.io (latido + alertas) y cargar las URLs.
+5. ~~Programar copias de seguridad~~ HECHO 15 dic: copia lógica diaria (`copia-diaria-bd` → almacenamiento `copias-bd`). Pendiente: simulacro de restauración en una base aparte; decidir semanales/mensuales.
+6. Tras el despliegue: ejecutar `scripts/recuperacion_30_dias.js` y revisar con Lili.
+7. Opcional (requiere autorización): importar al CRM los mensajes guardados en `lead_events` `MESSAGE_UNRESOLVABLE`.
+9. Tras desplegar: clasificar con `/control?cmd=tipo` los contactos no comerciales ya conocidos (los tres servicios médicos del 10–11 dic, proveedores, familia) y poner el número personal de Lili en `EXPORTAR_EXCLUIR`.
+10. Verificar en la app de Meta que el webhook esté suscrito a `smb_message_echoes` (sin eso no se detectan las conversaciones iniciadas desde la app).
+11. Limpiar datos personales del historial de git (procedimiento preparado; requiere repositorio privado y autorización para reescribir `main`).
+8. Mensajes `unsupported` (encuestas, una sola vista, ediciones): hoy solo alertan; evaluar respuesta automática pidiendo reenviar como texto.
+
+
 ## Cerrado — Bug producto formulario: usar form_name como fallback (11 ago 2026)
 
 **Cerrado (11 ago 2026).** `detectarProductoFormulario()` solo buscaba palabras
@@ -20,7 +36,7 @@ formulario fuera claramente de Mesa Auxiliar.
   pasan `formularioVinculado.form_name` al nuevo argumento.
 - 248/248 tests en verde (sin tests nuevos — la función pura ya estaba cubierta).
 
-**Nota:** este fix aplica a formularios NUEVOS. Carolina Salazar (573007863757)
+**Nota:** este fix aplica a formularios NUEVOS. La clienta del caso (573000000909)
 ya tiene su `form_name = null` en la fila existente — para corregirla en
 producción actualizar manualmente con el nombre real del formulario.
 
@@ -139,7 +155,7 @@ profundidad ≠ 15cm).
 ## Cerrado — la tarjeta de "Anuncio de Facebook" en WhatsApp puede mostrar otro anuncio (no es un bug nuestro)
 
 **Cerrado (27 jul 2026).** Lili reportó un caso con evidencia visual: el
-lead `573174689618` (conversación en la app de WhatsApp Business) mostraba
+lead `573000000906` (conversación en la app de WhatsApp Business) mostraba
 la tarjeta de "Anuncio de Facebook" con el texto de un anuncio de
 Escritorio Flotante, pero Olivia respondió sobre Mesa Auxiliar.
 

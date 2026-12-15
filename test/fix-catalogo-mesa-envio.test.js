@@ -2,7 +2,7 @@
 // Fix urgente (29 jul) — catálogo de Mesa Auxiliar tenía una sola ficha
 // mezclada (35x45x50cm, $420.000) que combinaba las dos variantes reales del
 // anuncio ("Mesa auxiliar desde $390.000", Compacta/Clásica — confirmado en
-// docs/PENDIENTES.md con referral_data real del lead 573174689618). Se separa
+// docs/PENDIENTES.md con referral_data real del lead 573000000906). Se separa
 // en dos fichas y se refuerza explícitamente que el costo de envío nacional
 // NUNCA se inventa/asume — se escala para que Lili confirme el valor exacto.
 //

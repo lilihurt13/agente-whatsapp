@@ -212,7 +212,7 @@ existe un lugar apropiado para este estado.
 
 ## Identificación del incidente real
 
-- Lead: `573104596410`
+- Lead: `573000000907`
 - Inicio: 27 de julio de 2026, 19:52
 - Turnos relevantes: 28 de julio de 2026, 09:59-10:02
 - Producto establecido conversacionalmente: Mesa Auxiliar
@@ -246,7 +246,7 @@ Después de instalar dependencias con scripts automáticos deshabilitados:
    determinística a Lili, sin enviar sustitutos.
 8. Se añadieron pruebas del incidente real, continuidad, cambio explícito de
    producto, ausencia de fallback, autorización y escalamiento por detalle.
-9. Segundo incidente (`573207629644`): un mensaje genérico fue identificado
+9. Segundo incidente (`573000000903`): un mensaje genérico fue identificado
    correctamente como Mesa Auxiliar desde el anuncio, pero la respuesta solo
    decía `"compacta"`/`"clásica"`. El selector ahora recibe directamente el
    producto detectado desde referral/formulario, en vez de intentar deducirlo
@@ -256,7 +256,7 @@ No se hizo commit, push ni despliegue.
 
 ## Segundo incidente real — producto correcto en texto, foto incorrecta
 
-- Lead: `573207629644`
+- Lead: `573000000903`
 - Fecha: 28 de julio de 2026, 16:54
 - Mensaje: `"¡Hola! Quiero más información"`
 - Respuesta: opciones compacta 35×45cm y clásica 45×45cm de Mesa Auxiliar

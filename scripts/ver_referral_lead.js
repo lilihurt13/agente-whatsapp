@@ -2,7 +2,7 @@
 // datos para un lead específico (por whatsapp_phone), para confirmar qué
 // llegó realmente vs. lo que Olivia usó al responder.
 //
-// Uso: DATABASE_URL="postgresql://...tu_url_publica..." node scripts/ver_referral_lead.js 573138910346
+// Uso: DATABASE_URL="postgresql://...tu_url_publica..." node scripts/ver_referral_lead.js 573000000902
 
 const { Client } = require('pg');
 

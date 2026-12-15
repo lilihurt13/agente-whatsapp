@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════
 // Fix (26 jul) — condición de carrera confirmada con el lead real
-// 573138910346 (id=11): capturarReferral() escribe a la BD de forma
+// 573000000902 (id=11): capturarReferral() escribe a la BD de forma
 // async/fire-and-forget y nunca muta el objeto `lead` en memoria. Cuando el
 // referral llega en el mismo mensaje que crea el lead, la lectura de
 // resultadoCRM.lead.referral_data ganaba la carrera contra la escritura.
@@ -27,7 +27,7 @@ test('construirReferralParaContexto — caso exacto del bug: lead nuevo (referra
   assert.equal(resultado.body, '60x15x3.6cm por $220.000');
 
   // Y con eso, la detección de producto (Ajuste 1) debe funcionar correctamente —
-  // esto es justo lo que fallaba en producción para el lead 573138910346.
+  // esto es justo lo que fallaba en producción para el lead 573000000902.
   const producto = app.detectarProductoDesdeReferral(resultado);
   assert.equal(producto, 'Repisa Flotante');
 });

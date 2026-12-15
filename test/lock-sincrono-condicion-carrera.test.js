@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════
 // Condición de carrera del webhook (auditoría 2 ago 2026) — lead real
-// Fernando Escobar (573014597175), 1 ago 11:58am: tres mensajes en ráfaga
+// cliente A (573000000905), 1 ago 11:58am: tres mensajes en ráfaga
 // de ~7 segundos ("Bogotá", "¿Tendrás más fotos?", "Hola buen día"). El
 // guard `procesando[from]` se reclamaba DENTRO del .then() de
 // capturarMensajeCRM() — es decir, después de un round-trip async a la BD —
@@ -60,14 +60,14 @@ test('liberarLockSiLoReclamamos — NUNCA libera el lock de OTRO mensaje que no 
 });
 
 // ─────────────────────────────────────────────────────────────────────────
-// Caso real: Fernando Escobar, 3 mensajes en ráfaga del mismo número.
+// Caso real: cliente A, 3 mensajes en ráfaga del mismo número.
 // Antes del fix, la reclamación async dejaba pasar más de uno. Con el lock
 // síncrono, solo el primero de la ráfaga debe llegar al punto donde el
 // webhook programaría procesarMensaje() — los otros dos deben quedar
 // bloqueados por el lock, sin tocar el del primero.
 // ─────────────────────────────────────────────────────────────────────────
-test('caso real Fernando Escobar — 3 mensajes en ráfaga del mismo número: solo el primero dispara procesarMensaje()', function() {
-  const numero = '573014597175';
+test('caso real cliente A — 3 mensajes en ráfaga del mismo número: solo el primero dispara procesarMensaje()', function() {
+  const numero = '573000000905';
   delete app.procesando[numero];
 
   const mensajes = ['Bogotá', '¿Tendrás más fotos?', 'Hola buen día'];

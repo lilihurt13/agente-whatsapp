@@ -17,7 +17,7 @@ test('sanitizarPayloadWebhook — redacta claves que lucen como token/secret/pas
   var sucio = {
     messaging_product: 'whatsapp',
     metadata: { phone_number_id: '123', access_token: 'shhh', display_phone_number: '+57 300 000 0000' },
-    contacts: [{ profile: { name: 'Lina' }, wa_id: '573168328198' }],
+    contacts: [{ profile: { name: 'Lina' }, wa_id: '573000000904' }],
     messages: [{
       id: 'wamid.ABC',
       type: 'text',
@@ -35,11 +35,11 @@ test('sanitizarPayloadWebhook — redacta claves que lucen como token/secret/pas
 
 test('sanitizarPayloadWebhook — no toca campos normales de contacts/messages', function() {
   var sucio = {
-    contacts: [{ profile: { name: 'Lina' }, wa_id: '573168328198' }],
+    contacts: [{ profile: { name: 'Lina' }, wa_id: '573000000904' }],
     messages: [{ id: 'wamid.ABC', type: 'text', text: { body: 'hola' } }]
   };
   var limpio = app.sanitizarPayloadWebhook(sucio);
-  assert.equal(limpio.contacts[0].wa_id, '573168328198');
+  assert.equal(limpio.contacts[0].wa_id, '573000000904');
   assert.equal(limpio.contacts[0].profile.name, 'Lina');
   assert.equal(limpio.messages[0].text.body, 'hola');
 });

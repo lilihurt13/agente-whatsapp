@@ -1,6 +1,6 @@
 # DOCUMENTO MAESTRO — Proyecto Olivia (Hecho por Lili)
 
-**Última actualización:** 5 de agosto de 2026
+**Última actualización:** 15 de diciembre de 2026 (Fase 0, rama sin desplegar)
 **Propósito de este documento:** ser el punto de partida para CUALQUIER asistente de IA nuevo (Claude Code, ChatGPT Codex, o cualquier otro) que retome este proyecto. Si estás retomando el trabajo en una sesión nueva o con una herramienta distinta, pega este documento completo al inicio antes de pedir cualquier cambio. Súbelo también a `docs/OLIVIA_DOCUMENTO_MAESTRO.md` en el repositorio para que quede accesible desde GitHub, no solo en un chat de Claude.
 
 ---
@@ -131,7 +131,7 @@ Al activar el flag, Olivia no preguntaba profundidad para medidas fuera de 15cm 
 ## 6. BUGS ABIERTOS SIN RESOLVER (27 julio)
 
 ### 6.1 Fotos enviadas sin que el cliente las pida — CORREGIDO EN RAMA, PENDIENTE DE DESPLIEGUE (28 julio)
-Historial real identificado: lead `573104596410`. Después de establecer Mesa Auxiliar, el cliente respondió `"Sala"`. Olivia ofreció fotos por iniciativa propia (`"¿Te gustaría verla en fotos...?"`), el cliente contestó `"Si"` y entonces Olivia disparó `[FOTOS_EXTRA]` con fotos equivocadas de Repisa.
+Historial real identificado: lead `573000000907`. Después de establecer Mesa Auxiliar, el cliente respondió `"Sala"`. Olivia ofreció fotos por iniciativa propia (`"¿Te gustaría verla en fotos...?"`), el cliente contestó `"Si"` y entonces Olivia disparó `[FOTOS_EXTRA]` con fotos equivocadas de Repisa.
 
 El diagnóstico en `feature/fix-fotos-contexto-conversacion` confirmó dos causas independientes:
 - el backend acepta `[FOTOS_EXTRA]` emitido por Claude sin exigir que el cliente haya pedido fotos explícitamente;
@@ -154,7 +154,7 @@ Implementación terminada en `feature/fix-fotos-contexto-conversacion`:
 - los saludos genéricos identificados por anuncio/formulario pasan ese producto
   directamente al selector de fotos; no dependen de que la respuesta visible
   repita el nombre del mueble. Esto cubre el segundo caso real
-  `573207629644` (texto correcto de Mesa Auxiliar, foto de otro producto).
+  `573000000903` (texto correcto de Mesa Auxiliar, foto de otro producto).
 
 Verificación: **159 pruebas aprobadas, 0 fallidas**, sintaxis válida. Aún no se ha hecho commit, push a `main` ni despliegue. Informe completo: `docs/DIAGNOSTICO_FOTOS_CONTEXTO_CONVERSACION.md`.
 
@@ -191,7 +191,7 @@ Sospecha original de Lili: Olivia no está usando datos de formulario (ciudad, v
 - **Mergeado a `main` (commit `244ba93`, merge `8cf3f10`) y pusheado el 3 de agosto de 2026.** Pendiente de confirmar con un caso real futuro que la alerta llegue a Lili cuando falte `message.from`.
 
 **Etapa 1 (cont.) — condición de carrera en mensajes en ráfaga — LOCK SÍNCRONO COMPLETADO (3 ago 2026):**
-- Causa real (lead Fernando Escobar, 573014597175, 1 ago 11:58am): 3 mensajes en ráfaga de ~7s ("Bogotá", "¿Tendrás más fotos?", "Hola buen día"). El guard `procesando[from]` se reclamaba DENTRO del `.then()` de `capturarMensajeCRM()` — después de un round-trip async a la BD — así que dos mensajes en ráfaga pasaban el guard a la vez: uno se perdía en silencio, el otro disparaba un saludo genérico ignorando lo ya hablado. Misma arquitectura de carrera en la rama de texto (`whatsapp_agent.js` ~3317-3390) y en la de media entrante (~3396-3440).
+- Causa real (lead "cliente A", 573000000905, 1 ago 11:58am): 3 mensajes en ráfaga de ~7s ("Bogotá", "¿Tendrás más fotos?", "Hola buen día"). El guard `procesando[from]` se reclamaba DENTRO del `.then()` de `capturarMensajeCRM()` — después de un round-trip async a la BD — así que dos mensajes en ráfaga pasaban el guard a la vez: uno se perdía en silencio, el otro disparaba un saludo genérico ignorando lo ya hablado. Misma arquitectura de carrera en la rama de texto (`whatsapp_agent.js` ~3317-3390) y en la de media entrante (~3396-3440).
 - Fix: `reclamarLockProcesando(numero)` / `liberarLockSiLoReclamamos(numero, yaHabiaMensajeEnProceso)` (funciones puras junto a `const procesando = {};`) mueven la reclamación al mismo tick **síncrono** del webhook, antes de cualquier `await`/promesa — no dentro del `.then()`.
 - **Mejora inmediata, no la solución completa** (aprobado por Lili tras corrección de diseño de ChatGPT): el lock evita la corrupción (nunca más un saludo genérico pisando una conversación en curso), pero un segundo mensaje en ráfaga se guarda en el historial sin generar respuesta en esa pasada — comportamiento determinista, documentado, no un bug. La solución completa (cola/debounce: agrupar mensajes consecutivos del mismo número en una ventana de 2-4s y responder una sola vez a todos juntos) **queda pendiente como siguiente iteración**.
 - Pruebas: `test/lock-sincrono-condicion-carrera.test.js` (nuevo, 5 pruebas) — incluye simulación exacta del caso real de 3 mensajes en ráfaga, confirmando que solo el primero dispararía `procesarMensaje()`. 210/210 pruebas totales pasan.
@@ -288,6 +288,35 @@ Pruebas originales: `test/cadencia-intencion-compra.test.js` (8 casos). 240/240 
 
 ---
 
+## FASE 0 (15 dic 2026) — Recuperación y supervisión · EN RAMA, SIN DESPLEGAR
+
+Rama `fase0/recuperacion-y-supervision`. Detalle completo, plan de despliegue y
+reversión: `docs/FASE_0_RECUPERACION_Y_SUPERVISION.md`.
+
+- **Clientes con nombre de usuario de WhatsApp (BSUID):** Meta manda `from_user_id`/`user_id` sin número. Antes se descartaban ("NO MANEJADO"); ahora el BSUID es un identificador válido (`esBsuid`, `esIdentificadorWhatsapp`) y se responde con `recipient`. `leads.whatsapp_phone` puede contener un BSUID (`CO.123…`).
+- **Ecos de la app WhatsApp Business:** `value.message_echoes` → `registrarMensajeDeLili()` (guarda como LILI y pausa). Antes Olivia respondía a conversaciones iniciadas por Lili desde la app.
+- **Telegram:** el 404 = token del bot inválido/revocado. `enviarTelegram()`/`verificarTelegram()` con diagnóstico y estado en `/salud`.
+- **Supervisión (`supervision.js`):** sin respuesta > 15 min, no procesados, WhatsApp, Telegram, vencimientos 15/7/1, cotizador, n8n, backups; latido externo (Healthchecks.io) para detectar caída propia; respaldo de alertas si Telegram falla. Rutas `/salud`, `/supervision`, `/supervision/resolver`.
+- **`last_business_message_at`** ahora se actualiza con cada respuesta de Olivia (antes solo con las de Lili).
+- **Tablas nuevas:** `supervision_alertas`, `credenciales_vencimiento`.
+- **Script:** `scripts/recuperacion_30_dias.js` (solo lectura).
+- **Pruebas:** 282/282.
+
+**Seguridad (pendiente de acción de Lili, fuera de la rama):** el historial público del repo contiene un token antiguo del bot de Telegram y el valor antiguo de `WEBHOOK_VERIFY_TOKEN`; los documentos públicos contienen nombres y teléfonos reales de clientes. Recomendación: revocar/rotar y volver el repositorio privado.
+
+
+### Tipos de contacto (15 dic, en rama)
+Olivia solo atiende clientes potenciales y existentes. Proveedores,
+contactos personales y servicios externos → silencio permanente.
+Conversación iniciada por Lili desde la app → silencio hasta
+`/control?cmd=delegar`. Sin reglas de reactivación automática aprobadas.
+Clasificación en la tabla `contactos_clasificacion` (módulo `contactos.js`).
+Ver `docs/FASE_0_RECUPERACION_Y_SUPERVISION.md` §9.
+
+### Copias de seguridad (15 dic, ACTIVO en producción)
+Servicio cron `copia-diaria-bd` → almacenamiento `copias-bd`, 7 copias
+diarias, registro en `copias_registro`. Ver §10 del documento de Fase 0.
+
 ## 7. PENDIENTES CONOCIDOS
 - Vistas nuevas en el panel para datos del CRM/cotizador
 - `MESSAGE_SENT_BY_OLIVIA` sin conectar (pospuesto a propósito)
@@ -313,6 +342,9 @@ Pruebas originales: `test/cadencia-intencion-compra.test.js` (8 casos). 240/240 
    (`AGENTS.md` y `CLAUDE.md`) y tener una comprobación automática en GitHub.
 
 ---
+
+- **(15 dic 2026)** Un canal de alertas que falla en silencio equivale a no tener alertas: siempre debe existir un segundo canal y un vigilante externo.
+- **(15 dic 2026)** Meta cambia la forma de los webhooks (BSUID, ecos de coexistencia). Todo mensaje no manejado debe generar alerta por un canal verificado, no solo un log.
 
 ## 9. CÓMO USAR ESTE DOCUMENTO CON OTRA IA DISTINTA A CLAUDE CODE
 1. Dale acceso al repo `lilihurt13/agente-whatsapp`

@@ -227,7 +227,7 @@ test('resolverProductoParaFotos — producto persistido gana sobre menciones ant
   }), 'Mesa Auxiliar');
 });
 
-test('resolverProductoParaFotos — caso real 573207629644: referral de Mesa Auxiliar gana aunque saludo solo diga compacta/clásica', function() {
+test('resolverProductoParaFotos — caso real 573000000903: referral de Mesa Auxiliar gana aunque saludo solo diga compacta/clásica', function() {
   assert.equal(app.resolverProductoParaFotos({
     textoActual: '¡Hola! Quiero más información',
     respuestaClaude: '¿Cuál de los dos tamaños te llama más la atención? La compacta de 35×45cm o la clásica de 45×45cm.',
