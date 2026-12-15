@@ -1039,6 +1039,11 @@ function aplicarSilencioSiCorresponde(numero) {
     marcarPausado(numero);
     console.log('🤫 Olivia en silencio con ' + numero + ': ' + clasificador.motivoSilencio(numero));
   }
+  // Modo "alerta" elegido por Lili en el panel: Olivia calla y le avisa.
+  // notificarLili ya evita repetir el aviso del mismo contacto en 5 min.
+  if (clasificador.debeAlertar(numero)) {
+    notificarLili(numero, 'Te escribió un contacto que marcaste como "avisarme" (' + (clasificador.TIPOS[(clasificador.obtener(numero) || {}).tipo] || 'contacto') + '). Olivia no respondió.');
+  }
   return true;
 }
 
@@ -2091,11 +2096,28 @@ function etiquetaCliente(identificador) {
 //  - nunca se registra el token.
 var estadoAlertas = { telegram: { ok: null, ultimoError: null, ultimoErrorEn: null, ultimoOkEn: null, fallosSeguidos: 0 } };
 
+// 🆕 FASE 0 (15 dic): revisa la FORMA del token sin revelarlo. Un 404 de
+// Telegram puede venir de un token revocado o de un token mal pegado
+// (comillas, espacios, prefijo "bot" duplicado). Devuelve null si la forma
+// es correcta o una descripción del problema (sin mostrar el valor).
+function problemaFormatoTokenTelegram(token) {
+  if (!token) return 'vacío';
+  if (token !== token.trim()) return 'tiene espacios o saltos de línea al inicio o al final';
+  if (/^["']|["']$/.test(token)) return 'está entre comillas';
+  if (/^bot/i.test(token)) return 'empieza con "bot" (la URL ya lo agrega: sobra)';
+  if (!/^\d{6,12}:[A-Za-z0-9_-]{30,50}$/.test(token)) return 'no tiene la forma número:clave que entrega @BotFather';
+  return null;
+}
+
 function diagnosticarErrorTelegram(error) {
   var data = error && error.response && error.response.data;
   var codigo = data && data.error_code;
   if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) return 'Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID en las variables';
-  if (codigo === 404 || codigo === 401) return 'Token del bot inválido o revocado (' + codigo + '): generar uno nuevo en @BotFather';
+  if (codigo === 404 || codigo === 401) {
+    var forma = problemaFormatoTokenTelegram(TELEGRAM_TOKEN);
+    if (forma) return 'TELEGRAM_TOKEN mal pegado en Railway: ' + forma + ' (' + codigo + '). Corregir el valor; no hace falta generar otro token';
+    return 'Token del bot revocado o de otro bot (' + codigo + '). Antes de generar uno nuevo: copiar el token VIGENTE desde @BotFather (/mybots → bot → API Token) o desde la credencial de n8n y pegarlo en TELEGRAM_TOKEN';
+  }
   if (codigo === 400 && data.description && /chat not found/i.test(data.description)) return 'TELEGRAM_CHAT_ID incorrecto o Lili no ha escrito /start al bot';
   if (codigo === 403) return 'El bot fue bloqueado o sacado del chat (403)';
   if (codigo === 429) return 'Telegram limitó los envíos (429)';
@@ -2634,6 +2656,23 @@ app.get('/panel/chat', function(req, res) {
   html += '</div>';
   html += '<div class="marcar-titulo">¿Lead cerrado que volvió a escribir?</div>';
   html += '<button class="btn-accion-full" style="background:#5a7fbd;color:#fff;margin-bottom:4px" onclick="reabrirLead(event)">🔄 Reabrir lead (pasa a Atendiendo yo)</button>';
+  // 🆕 FASE 0 (15 dic): clasificación manual del contacto y qué hace Olivia.
+  var clasifPanel = clasificador.obtener(numero) || { tipo: 'potencial', modo: null, iniciadaPorLili: false, delegada: false };
+  html += '<div class="marcar-titulo">👤 ¿Quién es este contacto? (Olivia solo atiende clientes)</div>';
+  html += '<select id="clasif-tipo" class="nota-input" style="min-height:auto">';
+  Object.keys(clasificador.TIPOS).forEach(function(t) {
+    html += '<option value="' + t + '"' + (clasifPanel.tipo === t ? ' selected' : '') + '>' + escapeHtml(clasificador.TIPOS[t]) + '</option>';
+  });
+  html += '</select>';
+  html += '<select id="clasif-modo" class="nota-input" style="min-height:auto">';
+  html += '<option value="auto"' + (!clasifPanel.modo ? ' selected' : '') + '>Automático según el tipo</option>';
+  Object.keys(clasificador.MODOS).forEach(function(m) {
+    html += '<option value="' + m + '"' + (clasifPanel.modo === m ? ' selected' : '') + '>' + escapeHtml(clasificador.MODOS[m]) + '</option>';
+  });
+  html += '</select>';
+  var motivoPanel = clasificador.motivoSilencio(numero);
+  html += '<div class="aviso">' + (motivoPanel ? '🤫 Ahora: ' + escapeHtml(motivoPanel) : (clasifPanel.iniciadaPorLili ? 'Conversación iniciada por ti, ya delegada a Olivia' : 'Ahora: Olivia puede atenderlo')) + '</div>';
+  html += '<button class="btn-nota" style="background:#5a534b;margin-bottom:6px" onclick="guardarClasificacion(event)">Guardar clasificación</button>';
   html += '<div class="marcar-titulo">📝 Nota privada (lo que hablaste por audio, qué esperas, etc.):</div>';
   html += '<textarea id="nota" class="nota-input" placeholder="Ej: Quedó de mandar fotos del material el viernes...">' + escapeHtml(notas[numero] || '') + '</textarea>';
   html += '<button class="btn-nota" onclick="guardarNota(event)">Guardar nota</button>';
@@ -2657,7 +2696,11 @@ app.get('/panel/chat', function(req, res) {
   html += 'fetch("/panel/enviar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM,texto:t})})';
   html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){location.reload()}else{alert("Error al enviar");b.disabled=false;b.textContent="Enviar"}})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent="Enviar"});}';
-  html += 'function agente(cmd){fetch("/control?cmd="+cmd+"&numero="+NUM+"&token="+TK).then(function(){location.reload()});}';
+  html += 'function agente(cmd){fetch("/control?cmd="+cmd+"&numero="+NUM+"&token="+TK).then(function(r){return r.text().then(function(t){if(!r.ok)alert(t);location.reload()})});}';
+  html += 'function guardarClasificacion(e){var b=e.target;b.disabled=true;b.textContent="Guardando...";';
+  html += 'fetch("/panel/clasificar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM,tipo:document.getElementById("clasif-tipo").value,modo:document.getElementById("clasif-modo").value})})';
+  html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){location.reload()}else{alert(d.error||"Error");b.disabled=false;b.textContent="Guardar clasificación"}})';
+  html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent="Guardar clasificación"});}';
   html += 'function dispararPlantilla(e){';
   html += 'if(!confirm("Se va a enviar este mensaje EXACTO a +"+NUM+":\\n\\n\\"Hola! 😊 Quería saber si pudiste revisar la información de tu repisa en roble. Cuéntame si tienes alguna duda, con gusto te ayudo 🌿\\"\\n\\nÚsalo solo si lleva más de 24h sin escribirte. El lead quedará PAUSADO (tú sigues con el control) — si prefieres que Olivia continúe sola cuando responda, activa el agente después con el botón de arriba."))return;';
   html += 'var b=e.target;b.disabled=true;b.textContent="Enviando...";';
@@ -2797,6 +2840,26 @@ app.post('/panel/enviar-plantilla', function(req, res) {
     console.error('Error disparando plantilla manual:', error.message);
     res.json({ ok: false });
   });
+});
+
+// 🆕 FASE 0 (15 dic): Lili clasifica un contacto desde el panel y decide si
+// Olivia lo atiende, se queda en silencio o se queda en silencio y le avisa.
+app.post('/panel/clasificar', function(req, res) {
+  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
+  if (!esIdentificadorWhatsapp(numero)) return res.json({ ok: false, error: 'Número inválido' });
+  var modo = req.body.modo || 'auto';
+  clasificador.clasificar(numero, req.body.tipo).then(function() {
+    return clasificador.fijarModo(numero, modo);
+  }).then(function() {
+    if (clasificador.debeGuardarSilencio(numero)) {
+      marcarPausado(numero);
+    } else if (modo === 'atender') {
+      quitarPausado(numero);
+    }
+    console.log('Clasificación desde panel para ' + numero + ': ' + req.body.tipo + ' / ' + modo);
+    res.json({ ok: true, silencio: clasificador.debeGuardarSilencio(numero) });
+  }).catch(function(e) { res.json({ ok: false, error: e.message }); });
 });
 
 app.post('/panel/nota', function(req, res) {
@@ -5011,6 +5074,7 @@ app.nombrePerfilWhatsapp = nombrePerfilWhatsapp;
 app.registrarMensajeDeLili = registrarMensajeDeLili;
 app.etiquetaCliente = etiquetaCliente;
 app.diagnosticarErrorTelegram = diagnosticarErrorTelegram;
+app.problemaFormatoTokenTelegram = problemaFormatoTokenTelegram;
 app.enviarTelegram = enviarTelegram;
 app.verificarTelegram = verificarTelegram;
 app.estadoAlertas = estadoAlertas;

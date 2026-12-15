@@ -60,7 +60,8 @@ var SQL_TABLAS = [
     'iniciada_por_lili BOOLEAN NOT NULL DEFAULT false, ' +
     'delegada BOOLEAN NOT NULL DEFAULT false, ' +
     'actualizado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()' +
-  ')'
+  ')',
+  'ALTER TABLE contactos_clasificacion ADD COLUMN IF NOT EXISTS modo TEXT'
 ];
 
 function crearSupervisor(deps) {

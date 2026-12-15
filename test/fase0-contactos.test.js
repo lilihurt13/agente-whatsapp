@@ -25,7 +25,7 @@ function poolMemoria() {
     filas,
     query: async function(sql, p) {
       if (sql.indexOf('INSERT INTO contactos_clasificacion') === 0) {
-        filas[p[0]] = { numero: p[0], tipo: p[1], iniciada_por_lili: p[2], delegada: p[3] };
+        filas[p[0]] = { numero: p[0], tipo: p[1], iniciada_por_lili: p[2], delegada: p[3], modo: p[4] };
         return { rows: [] };
       }
       if (sql.indexOf('SELECT numero, tipo') === 0) return { rows: Object.values(filas) };
@@ -193,4 +193,80 @@ test('/control: tipo, reanudar bloqueado para no comerciales, delegar para inici
   assert.equal(r3.status, 200);
   assert.equal(app.pausados['573000000603'], undefined);
   assert.equal(app.clasificador.debeGuardarSilencio('573000000603'), false);
+});
+
+// ── Modo individual desde el panel (atender / silencio / alerta) ──────────
+
+test('modo silencio o alerta calla a Olivia aunque sea cliente; alerta además avisa', async function() {
+  const c = crearClasificador({ pool: poolMemoria(), log: { log() {}, error() {} } });
+  await c.clasificar('573000000701', 'cliente');
+  await c.fijarModo('573000000701', 'silencio');
+  assert.equal(c.debeGuardarSilencio('573000000701'), true);
+  assert.equal(c.debeAlertar('573000000701'), false);
+  await c.fijarModo('573000000701', 'alerta');
+  assert.equal(c.debeGuardarSilencio('573000000701'), true);
+  assert.equal(c.debeAlertar('573000000701'), true);
+  assert.match(c.motivoSilencio('573000000701'), /me avisa/);
+});
+
+test('modo atender delega una conversación iniciada por Lili; no se permite con no comerciales', async function() {
+  const c = crearClasificador({ pool: poolMemoria(), log: { log() {}, error() {} } });
+  await c.registrarInicioLili('573000000702');
+  await c.fijarModo('573000000702', 'atender');
+  assert.equal(c.debeGuardarSilencio('573000000702'), false);
+  await c.clasificar('573000000703', 'proveedor');
+  await assert.rejects(c.fijarModo('573000000703', 'atender'), /solo atiende clientes/);
+  await c.fijarModo('573000000703', 'alerta');
+  assert.equal(c.debeAlertar('573000000703'), true);
+});
+
+test('pasar a no comercial anula un "atender" previo; modo auto vuelve a la regla por tipo', async function() {
+  const c = crearClasificador({ pool: poolMemoria(), log: { log() {}, error() {} } });
+  await c.clasificar('573000000704', 'potencial');
+  await c.fijarModo('573000000704', 'atender');
+  await c.clasificar('573000000704', 'personal');
+  assert.equal(c.obtener('573000000704').modo, null);
+  assert.equal(c.debeGuardarSilencio('573000000704'), true);
+  await assert.rejects(c.fijarModo('573000000704', 'cualquiera'), /Modo no válido/);
+});
+
+test('el modo se guarda y sobrevive a un reinicio', async function() {
+  const pool = poolMemoria();
+  const c1 = crearClasificador({ pool, log: { log() {}, error() {} } });
+  await c1.fijarModo('573000000705', 'alerta');
+  const c2 = crearClasificador({ pool, log: { log() {}, error() {} } });
+  await c2.cargar();
+  assert.equal(c2.debeAlertar('573000000705'), true);
+});
+
+function enviarJson(server, ruta, cuerpo) {
+  return new Promise(function(resolve, reject) {
+    const datos = JSON.stringify(cuerpo);
+    const req = http.request({ port: server.address().port, path: ruta, method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(datos) } }, function(res) {
+      let b = ''; res.on('data', function(d) { b += d; }); res.on('end', function() { resolve({ status: res.statusCode, body: JSON.parse(b || '{}') }); });
+    });
+    req.on('error', reject); req.end(datos);
+  });
+}
+
+test('panel: clasificar como servicio externo con alerta pausa a Olivia; panel/chat muestra los selectores', async function(t) {
+  app.__setPoolParaPruebas(crearPoolSimulado());
+  const server = app.listen(0);
+  t.after(function() { server.close(); });
+  const tok = process.env.CONTROL_TOKEN;
+  delete app.pausados['573000000801'];
+  const r = await enviarJson(server, '/panel/clasificar', { token: tok, numero: '573000000801', tipo: 'servicio_externo', modo: 'alerta' });
+  assert.equal(r.body.ok, true);
+  assert.equal(r.body.silencio, true);
+  assert.equal(app.pausados['573000000801'], true);
+  const r2 = await enviarJson(server, '/panel/clasificar', { token: tok, numero: '573000000801', tipo: 'servicio_externo', modo: 'atender' });
+  assert.equal(r2.body.ok, false);
+  assert.match(r2.body.error, /solo atiende clientes/);
+  const r3 = await enviarJson(server, '/panel/clasificar', { token: 'malo', numero: '573000000801', tipo: 'cliente', modo: 'atender' });
+  assert.equal(r3.status, 403);
+  const html = await pedir(server, '/panel/chat?token=' + encodeURIComponent(tok) + '&numero=573000000801');
+  assert.equal(html.status, 200);
+  assert.match(html.body, /clasif-tipo/);
+  assert.match(html.body, /Servicio externo/);
+  assert.match(html.body, /me avisa/);
 });

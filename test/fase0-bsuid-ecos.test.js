@@ -159,3 +159,14 @@ test('nombrePerfilWhatsapp — nombre y usuario para mostrar en alertas', functi
   assert.equal(app.nombrePerfilWhatsapp([{ profile: { name: 'Ana' } }]), 'Ana');
   assert.equal(app.nombrePerfilWhatsapp([]), null);
 });
+
+test('problemaFormatoTokenTelegram detecta tokens mal pegados sin revelarlos', function() {
+  const ficticio = '123456789:' + 'A'.repeat(35);
+  assert.equal(app.problemaFormatoTokenTelegram(ficticio), null);
+  assert.match(app.problemaFormatoTokenTelegram(' ' + ficticio), /espacios/);
+  assert.match(app.problemaFormatoTokenTelegram(ficticio + '\n'), /espacios/);
+  assert.match(app.problemaFormatoTokenTelegram('"' + ficticio + '"'), /comillas/);
+  assert.match(app.problemaFormatoTokenTelegram('bot' + ficticio), /bot/);
+  assert.match(app.problemaFormatoTokenTelegram('abc'), /forma/);
+  assert.equal(app.problemaFormatoTokenTelegram('bot' + ficticio).indexOf(ficticio), -1, 'nunca incluye el valor');
+});

@@ -7,7 +7,7 @@ Ver `docs/FASE_0_RECUPERACION_Y_SUPERVISION.md`. Pendiente fuera del código:
 2. Rotar `WEBHOOK_VERIFY_TOKEN` (el valor antiguo está en el historial público) y volver privado el repositorio.
 3. Agregar `META_APP_ID`; renovar `PAGE_ACCESS_TOKEN` (vencido ~2 oct 2026).
 4. Crear cuentas/verificaciones en Healthchecks.io (latido + alertas) y cargar las URLs.
-5. ~~Programar copias de seguridad~~ HECHO 15 dic: copia lógica diaria (`copia-diaria-bd` → almacenamiento `copias-bd`). Pendiente: simulacro de restauración en una base aparte; decidir semanales/mensuales.
+5. ~~Programar copias de seguridad~~ HECHO 15 dic: copia lógica diaria (`copia-diaria-bd` → almacenamiento `copias-bd`). Política 7/4/6 activa y simulacro mensual automático (primer simulacro OK el 15 dic).
 6. Tras el despliegue: ejecutar `scripts/recuperacion_30_dias.js` y revisar con Lili.
 7. Opcional (requiere autorización): importar al CRM los mensajes guardados en `lead_events` `MESSAGE_UNRESOLVABLE`.
 9. Tras desplegar: clasificar con `/control?cmd=tipo` los contactos no comerciales ya conocidos (los tres servicios médicos del 10–11 dic, proveedores, familia) y poner el número personal de Lili en `EXPORTAR_EXCLUIR`.

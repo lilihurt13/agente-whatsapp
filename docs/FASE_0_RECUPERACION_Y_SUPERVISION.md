@@ -106,7 +106,11 @@ iniciada por Lili**. Solo atiende a los dos primeros.
   - `cmd=tipo&numero=…&tipo=potencial|cliente|proveedor|personal|servicio_externo`
   - `cmd=delegar&numero=…`
   - `cmd=estado` ahora muestra la clasificación.
-- Código: `contactos.js`; pruebas: `test/fase0-contactos.test.js` (13).
+- **Panel** (`/panel/chat` → ⚙️ Acciones → "¿Quién es este contacto?"): Lili
+  elige el tipo y el modo individual: *Automático según el tipo*, *Olivia
+  atiende* (solo clientes), *Olivia en silencio* u *Olivia en silencio y me
+  avisa* (aviso por Telegram cuando el contacto escribe, máximo uno cada 5 min).
+- Código: `contactos.js`; pruebas: `test/fase0-contactos.test.js` (18).
 
 Límite conocido: la detección de "iniciada por Lili" depende de que Meta
 envíe los ecos de la app (`smb_message_echoes`). Si ese campo no está
@@ -124,6 +128,14 @@ Pro, USD 20/mes). En su lugar:
   almacenamiento privado `copias-bd` (carpeta `diaria/`), conserva las 7
   más recientes y anota cada copia en la tabla `copias_registro`.
 - Olivia revisa esa tabla: si la última copia tiene más de 30 h, alerta.
+- Política (autorizada 15 dic): 7 diarias, 4 semanales (domingos) y 6
+  mensuales (día 1), en hora de Colombia (cron `0 8 * * *` UTC = 3:00 a. m.
+  COT; Colombia no cambia de horario).
+- Simulacro automático: servicio `prueba-restauracion`, día 2 de cada mes:
+  restaura la copia más reciente en una base temporal dentro de su propio
+  contenedor, compara filas por tabla con producción (solo lectura, con
+  credenciales de solo lectura del almacenamiento) y destruye la base.
+  Primer simulacro 15 dic: 16 tablas, 3.832 filas, todo coincide.
 - Recuperación: descargar el archivo `.dump` del almacenamiento y ejecutar
   `pg_restore --clean --if-exists --no-owner -d <DATABASE_URL> archivo.dump`
   (o restaurar primero en una base nueva para revisar antes de reemplazar).

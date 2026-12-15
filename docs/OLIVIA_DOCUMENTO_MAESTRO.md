@@ -311,11 +311,13 @@ contactos personales y servicios externos → silencio permanente.
 Conversación iniciada por Lili desde la app → silencio hasta
 `/control?cmd=delegar`. Sin reglas de reactivación automática aprobadas.
 Clasificación en la tabla `contactos_clasificacion` (módulo `contactos.js`).
+Panel: selector de tipo y modo (atender / silencio / silencio + aviso).
 Ver `docs/FASE_0_RECUPERACION_Y_SUPERVISION.md` §9.
 
 ### Copias de seguridad (15 dic, ACTIVO en producción)
-Servicio cron `copia-diaria-bd` → almacenamiento `copias-bd`, 7 copias
-diarias, registro en `copias_registro`. Ver §10 del documento de Fase 0.
+Servicio cron `copia-diaria-bd` → almacenamiento `copias-bd`: 7 diarias,
+4 semanales, 6 mensuales; registro en `copias_registro`; simulacro mensual
+automático (`prueba-restauracion`). Ver §10 del documento de Fase 0.
 
 ## 7. PENDIENTES CONOCIDOS
 - Vistas nuevas en el panel para datos del CRM/cotizador
