@@ -17,7 +17,8 @@ const pool = new Pool({ connectionString: E.DATABASE_URL, ssl: E.DATABASE_URL &&
 
 async function zernioFetch(metodo, ruta, cuerpo, clave) {
   const h = { Authorization: 'Bearer ' + E.ZERNIO_API_KEY, 'Content-Type': 'application/json' };
-  if (clave) h['Idempotency-Key'] = clave;
+  // Zernio exige Idempotency-Key en todo envío (POST); uno nuevo por envío.
+  if (metodo !== 'GET') h['Idempotency-Key'] = clave || require('node:crypto').randomUUID();
   const r = await fetch(ZERNIO + ruta, { method: metodo, headers: h, body: cuerpo ? JSON.stringify(cuerpo) : undefined });
   const texto = await r.text();
   if (!r.ok) throw new Error('Zernio ' + r.status + ': ' + texto.slice(0, 300));
