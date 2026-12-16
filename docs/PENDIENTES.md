@@ -331,3 +331,4 @@ Advanced Access ya quedó activo.
 
 - [ ] Activar el modo automático cuando Lili valide las respuestas con su cuenta de prueba.
 - [ ] Integrar Veta y Olivia (historial compartido de clientes) — fase posterior.
+- 16 dic 2026 · Veta v1 validada de extremo a extremo con la cuenta de prueba (DM, borrador, alerta, aprobación, aprendizaje, comentarios). Sigue en modo borrador para clientes reales. Pendiente: Lili decide cuándo pasar a `/modo auto`. El servicio `veta` de Railway despliega desde la rama `veta/v1` (no desde `main`).
