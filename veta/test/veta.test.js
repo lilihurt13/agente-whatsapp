@@ -36,6 +36,10 @@ test('normaliza mensajes, salidas y comentarios (v2 y v1)', function() {
   assert.strictEqual(s.tipo, 'salida');
   const c = normalizarEvento({ type: 'comment.received', data: { object: { accountId: 'acc', platformPostId: 'p1', id: '99', text: '¿precio?', author: { username: 'cami' } } } });
   assert.deepStrictEqual([c.tipo, c.idComentario, c.usuario], ['comentario', 'acc:p1:99', 'cami']);
+  // v2 real: el texto viene en `message` (cadena) y el remitente en senderName/senderUsername.
+  const r = normalizarEvento({ type: 'message.received', data: { object: { id: 'm1', type: 'message', conversationId: 'c9',
+    accountId: 'acc', message: 'Hola, ¿cuánto vale una repisa de 100 cm?', senderId: '1', senderName: 'lili', direction: 'incoming', attachments: [] } } });
+  assert.deepStrictEqual([r.tipo, r.conversacion, r.usuario, r.texto], ['entrada', 'c9', 'lili', 'Hola, ¿cuánto vale una repisa de 100 cm?']);
 });
 
 test('firma Standard Webhooks', function() {

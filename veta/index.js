@@ -4,7 +4,8 @@
 // avisa a Lili por Telegram. Variables: ver README.md.
 const express = require('express');
 const { Pool } = require('pg');
-const { crearVeta, firmaValida } = require('./nucleo');
+const nucleo = require('./nucleo');
+const { crearVeta, firmaValida } = nucleo;
 const { crearIA } = require('./ia');
 
 const E = process.env;
@@ -77,7 +78,11 @@ app.post('/webhooks/zernio', express.raw({ type: '*/*', limit: '2mb' }), async f
     const nuevo = await pool.query('INSERT INTO veta_eventos (id, tipo, payload) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING', [id, evt.type || evt.event || '', evt]);
     if (!nuevo.rowCount) return; // reintento ya procesado
     const r = await veta.procesarEvento(evt);
-    console.log('[veta] ' + (evt.type || evt.event) + ' → ' + r.accion);
+    await pool.query('UPDATE veta_eventos SET resultado = $2 WHERE id = $1', [id, r.accion]);
+    console.log('[veta] ' + (evt.type || evt.event) + ' → ' + r.accion + (r.motivo ? ' (' + r.motivo + ')' : ''));
+    if (r.accion === 'ignorado' && /^(message|comment)/.test(evt.type || evt.event || '')) {
+      console.log('[veta] estructura del evento ignorado: ' + JSON.stringify(nucleo.forma(evt)));
+    }
   } catch (e) {
     console.error('[veta] error procesando evento ' + id + ':', e.message);
     telegram.enviar('⚠️ Veta tuvo un error con un ' + (evt.type || 'evento') + ': ' + e.message.slice(0, 200));
@@ -111,11 +116,27 @@ async function escucharTelegram() {
   setImmediate(escucharTelegram);
 }
 
+// Al arrancar, vuelve a procesar los mensajes y comentarios de las últimas 6 horas
+// que quedaron sin atender (p. ej. por un error ya corregido). Solo una vez por evento.
+async function reprocesarRecientes() {
+  const r = await pool.query("SELECT id, payload FROM veta_eventos WHERE (resultado IS NULL OR resultado = 'ignorado') " +
+    "AND (tipo LIKE 'message.received%' OR tipo LIKE 'comment.received%') AND recibido_en > NOW() - INTERVAL '6 hours' ORDER BY recibido_en");
+  for (const fila of r.rows) {
+    try {
+      const res = await veta.procesarEvento(fila.payload);
+      await pool.query('UPDATE veta_eventos SET resultado = $2 WHERE id = $1', [fila.id, res.accion === 'ignorado' ? 'ignorado_final' : res.accion]);
+      console.log('[veta] reprocesado ' + fila.id + ' → ' + res.accion + (res.motivo ? ' (' + res.motivo + ')' : ''));
+      if (res.accion === 'ignorado') console.log('[veta] estructura: ' + JSON.stringify(nucleo.forma(fila.payload)));
+    } catch (e) { console.error('[veta] no pude reprocesar ' + fila.id + ': ' + e.message); }
+  }
+}
+
 async function arrancar() {
   const f = falta(['DATABASE_URL', 'ZERNIO_API_KEY', 'ZERNIO_WEBHOOK_SECRET', 'ANTHROPIC_API_KEY', 'VETA_TELEGRAM_TOKEN', 'TELEGRAM_CHAT_ID']);
   if (f.length) console.warn('[veta] faltan variables: ' + f.join(', '));
   await veta.asegurarTablas();
   await pool.query("DELETE FROM veta_eventos WHERE recibido_en < NOW() - INTERVAL '30 days'");
+  await reprocesarRecientes();
   app.listen(E.PORT || 3000, function() { console.log('[veta] escuchando en el puerto ' + (E.PORT || 3000) + ' · modo ' + (E.VETA_MODO || 'borrador')); });
   escucharTelegram();
   setInterval(function() { veta.recordarPendientes().catch(function(e) { console.error('[veta] recordatorio:', e.message); }); }, 15 * 60 * 1000);

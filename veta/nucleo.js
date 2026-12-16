@@ -17,7 +17,8 @@ const ESQUEMA = [
      telegram_msg_id BIGINT, creado_en TIMESTAMPTZ DEFAULT NOW())`,
   `CREATE TABLE IF NOT EXISTS veta_conocimiento (id SERIAL PRIMARY KEY, pregunta TEXT, respuesta TEXT,
      activo BOOLEAN DEFAULT TRUE, creado_en TIMESTAMPTZ DEFAULT NOW())`,
-  `CREATE TABLE IF NOT EXISTS veta_config (clave TEXT PRIMARY KEY, valor TEXT)`
+  `CREATE TABLE IF NOT EXISTS veta_config (clave TEXT PRIMARY KEY, valor TEXT)`,
+  `ALTER TABLE veta_eventos ADD COLUMN IF NOT EXISTS resultado TEXT`
 ];
 
 function primero() {
@@ -33,7 +34,7 @@ function normalizarEvento(evt) {
   const tipo = String(primero(evt && evt.type, evt && evt.event) || '');
   const obj = (evt && evt.data && (evt.data.object || evt.data)) || evt || {};
   if (tipo.indexOf('comment') === 0) {
-    const c = obj.comment || obj;
+    const c = (obj.comment && typeof obj.comment === 'object') ? obj.comment : obj;
     const autor = c.author || c.from || c.user || {};
     const cuenta = primero(obj.accountId, obj.account && obj.account.id, c.accountId, evt.account && evt.account.id);
     const postPlat = primero(c.platformPostId, obj.platformPostId, c.post && c.post.platformPostId, c.postId);
@@ -50,8 +51,10 @@ function normalizarEvento(evt) {
     };
   }
   if (tipo.indexOf('message') === 0) {
-    const m = obj.message || obj;
-    const remitente = m.sender || m.from || obj.sender || {};
+    // En v2, data.object ES el mensaje y su texto viene en `message` (cadena).
+    const m = (obj.message && typeof obj.message === 'object') ? obj.message : obj;
+    const remitente = (typeof m.sender === 'object' && m.sender) || (typeof m.from === 'object' && m.from) ||
+      (typeof obj.sender === 'object' && obj.sender) || {};
     const conv = primero(m.conversationId, obj.conversationId, obj.conversation && obj.conversation.id,
       m.conversation && m.conversation.id);
     let direccion = primero(m.direction, obj.direction);
@@ -60,7 +63,8 @@ function normalizarEvento(evt) {
       tipo: direccion === 'outgoing' ? 'salida' : 'entrada', evento: tipo, conversacion: conv,
       plataforma: primero(m.platform, obj.platform, obj.account && obj.account.platform) || 'instagram',
       texto: primero(m.text, m.content, typeof m.message === 'string' ? m.message : null, m.body) || '',
-      usuario: primero(remitente.username, remitente.name, obj.participant && obj.participant.username) || 'desconocido',
+      usuario: primero(remitente.username, m.senderUsername, obj.participant && obj.participant.username,
+        obj.participantUsername, remitente.name, m.senderName) || 'desconocido',
       idMensaje: primero(m.id, m.messageId, m.platformMessageId, obj.zernioMessageId),
       adjunto: !!(m.attachments && m.attachments.length),
       standby: !!(m.metadata && m.metadata.standby)
@@ -203,10 +207,11 @@ function crearVeta(dep) {
   async function procesarEvento(evt) {
     const e = normalizarEvento(evt);
     if (e.tipo === 'entrada') {
-      if (e.plataforma !== 'instagram' || !e.conversacion) return { accion: 'ignorado' };
-      if (e.standby) return { accion: 'ignorado' };
+      if (e.plataforma !== 'instagram') return { accion: 'ignorado', motivo: 'plataforma ' + e.plataforma };
+      if (!e.conversacion) return { accion: 'ignorado', motivo: 'sin conversación' };
+      if (e.standby) return { accion: 'ignorado', motivo: 'standby (otra app controla el hilo)' };
       const texto = e.texto || (e.adjunto ? '[el cliente envió una imagen o archivo]' : '');
-      if (!texto) return { accion: 'ignorado' };
+      if (!texto) return { accion: 'ignorado', motivo: 'sin texto' };
       return atender('dm', e.conversacion, e.conversacion, e.usuario, texto, {});
     }
     if (e.tipo === 'salida') {
@@ -344,4 +349,15 @@ function firmaValida(secreto, id, timestamp, cuerpo, cabeceraFirma, ahoraSeg) {
   });
 }
 
-module.exports = { crearVeta, normalizarEvento, firmaValida, ESQUEMA };
+// Estructura de un evento sin valores (para diagnosticar sin exponer datos de clientes).
+function forma(v, prof) {
+  prof = prof || 0;
+  if (v === null || typeof v !== 'object') return typeof v;
+  if (prof > 3) return Array.isArray(v) ? '[…]' : '{…}';
+  if (Array.isArray(v)) return v.length ? [forma(v[0], prof + 1)] : [];
+  const o = {};
+  Object.keys(v).forEach(function(k) { o[k] = forma(v[k], prof + 1); });
+  return o;
+}
+
+module.exports = { crearVeta, normalizarEvento, firmaValida, forma, ESQUEMA };
