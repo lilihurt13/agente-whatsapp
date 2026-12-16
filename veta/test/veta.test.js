@@ -182,4 +182,9 @@ test('flujo completo con base de datos', { skip: !URL && 'sin TEST_DATABASE_URL'
     assert.match(await veta.respuestaDeLili(p.telegram_msg_id, 'Sí, de 25 cm queda en $390.000'), /aprendido/);
     assert.strictEqual(d.enviados.length, antes + 2);
   });
+  await t.test('respuesta automática a cuenta de prueba avisa a Lili', async function() {
+    decisiones.push(respuesta);
+    await veta.procesarEvento({ type: 'comment.received', data: { object: { accountId: 'acc', platformPostId: 'p9', id: '77', text: 'Precio', author: { username: 'lilihurt' } } } });
+    assert.match(d.alertas.pop(), /🧪[\s\S]*en público/);
+  });
 });

@@ -334,3 +334,4 @@ Desde el 15 dic 2026 este repositorio también contiene `veta/`, el servicio que
 - 16 dic 2026 · Veta: en v2 el remitente llega con su nombre visible; Veta lee el @usuario real con `GET /v2/conversations/{id}` (participantUsername) para reconocer cuentas de prueba sin depender de nombres. En Telegram, "ok", "no" o "pausa" escritos sin responder a la alerta se aplican solo si hay exactamente una alerta abierta.
 - 16 dic 2026 · Veta: todo envío a Zernio lleva el encabezado obligatorio `Idempotency-Key` (antes faltaba y Zernio respondía 400).
 - 16 dic 2026 · Veta: un texto con notas por completar entre corchetes ([Lili: …]) nunca se envía a un cliente: «ok» lo rechaza, el envío automático lo convierte en alerta y `enviar()` lo bloquea como última barrera. Lili debe responder la alerta con el texto final.
+- 16 dic 2026 · Veta: cada respuesta automática a una cuenta de prueba (DM o comentario) se notifica a Lili en Telegram con 🧪, para validar sin abrir Instagram.

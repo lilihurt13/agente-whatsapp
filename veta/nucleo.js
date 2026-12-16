@@ -198,8 +198,9 @@ function crearVeta(dep) {
     }
     if (decision.accion === 'responder' && decision.respuesta && puedeEnviarSola) {
       await enviar(canal, destinoRespuesta, decision.respuesta, usuario);
-      if (decision.oportunidad === 'alta') {
-        await telegram.enviar('🔥 Veta · oportunidad en ' + etiquetaCanal(canal) + ' de @' + usuario + ': «' + texto.slice(0, 300) + '»\nRespondí: «' + decision.respuesta + '»');
+      if (decision.oportunidad === 'alta' || esPrueba) {
+        await telegram.enviar((esPrueba ? '🧪 Veta · prueba · ' : '🔥 Veta · oportunidad en ') + etiquetaCanal(canal) + ' de @' + usuario +
+          ': «' + texto.slice(0, 300) + '»\nRespondí' + (canal === 'comentario' ? ' en público' : '') + ': «' + decision.respuesta + '»');
       }
       return { accion: 'respondida', decision: decision };
     }
