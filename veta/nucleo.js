@@ -65,6 +65,8 @@ function normalizarEvento(evt) {
       texto: primero(m.text, m.content, typeof m.message === 'string' ? m.message : null, m.body) || '',
       usuario: primero(remitente.username, m.senderUsername, obj.participant && obj.participant.username,
         obj.participantUsername, remitente.name, m.senderName) || 'desconocido',
+      // true solo si es el @usuario real (no el nombre visible, que puede repetirse entre personas)
+      usuarioSeguro: !!primero(remitente.username, m.senderUsername, obj.participant && obj.participant.username, obj.participantUsername),
       idMensaje: primero(m.id, m.messageId, m.platformMessageId, obj.zernioMessageId),
       adjunto: !!(m.attachments && m.attachments.length),
       standby: !!(m.metadata && m.metadata.standby)
@@ -212,7 +214,16 @@ function crearVeta(dep) {
       if (e.standby) return { accion: 'ignorado', motivo: 'standby (otra app controla el hilo)' };
       const texto = e.texto || (e.adjunto ? '[el cliente envió una imagen o archivo]' : '');
       if (!texto) return { accion: 'ignorado', motivo: 'sin texto' };
-      return atender('dm', e.conversacion, e.conversacion, e.usuario, texto, {});
+      let usuario = e.usuario;
+      if (!e.usuarioSeguro && zernio.conversacion) {
+        // v2 trae el nombre visible; el @usuario se lee de la conversación en Zernio.
+        try {
+          const c = await zernio.conversacion(e.conversacion);
+          const o = (c && c.data) || c || {};
+          if (o.participantUsername) usuario = o.participantUsername;
+        } catch (err) { log.error('[veta] no pude leer el @usuario de ' + e.conversacion + ': ' + err.message); }
+      }
+      return atender('dm', e.conversacion, e.conversacion, usuario, texto, {});
     }
     if (e.tipo === 'salida') {
       if (!e.conversacion || fueEnviadoPorVeta(e.conversacion, e.texto)) return { accion: 'propio' };
@@ -229,6 +240,18 @@ function crearVeta(dep) {
       return atender('comentario', 'comentario:' + e.idComentario, e.idComentario, e.usuario, e.texto, { ref: e.postId, enlace: e.enlace });
     }
     return { accion: 'ignorado' };
+  }
+
+  // "ok", "no" o "pausa" escritos sin responder a la alerta: se aplican solo si hay
+  // exactamente una alerta abierta; si hay varias, se pide responder a la alerta.
+  async function mensajeSuelto(texto) {
+    const t = texto.trim();
+    const ayuda = 'Para responder a un cliente, responde a su alerta (mantén pulsado el mensaje → Responder). /ayuda para ver comandos.';
+    if (!/^(ok|no|pausa)$/i.test(t)) return ayuda;
+    const r = await db.query("SELECT telegram_msg_id FROM veta_pendientes WHERE estado = 'abierto' AND telegram_msg_id IS NOT NULL");
+    if (r.rows.length === 1) return respuestaDeLili(r.rows[0].telegram_msg_id, t);
+    if (!r.rows.length) return 'No hay alertas esperando tu decisión.';
+    return 'Hay ' + r.rows.length + ' alertas abiertas: responde directamente a la que corresponde (mantén pulsado → Responder).';
   }
 
   // Respuesta de Lili en Telegram a una alerta.
@@ -331,7 +354,7 @@ function crearVeta(dep) {
     return viejas.length;
   }
 
-  return { asegurarTablas, procesarEvento, respuestaDeLili, comando, recordarPendientes, conversacionesPendientes, modo, cuentasPrueba, _fueEnviadoPorVeta: fueEnviadoPorVeta };
+  return { asegurarTablas, procesarEvento, respuestaDeLili, mensajeSuelto, comando, recordarPendientes, conversacionesPendientes, modo, cuentasPrueba, _fueEnviadoPorVeta: fueEnviadoPorVeta };
 }
 
 // Verificación de firma Standard Webhooks (v2 de Zernio).

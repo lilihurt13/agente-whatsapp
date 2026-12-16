@@ -26,6 +26,7 @@ async function zernioFetch(metodo, ruta, cuerpo, clave) {
 
 const zernio = {
   enviarDM: function(conversacion, texto) { return zernioFetch('POST', '/messages', { conversationId: conversacion, message: texto }); },
+  conversacion: function(id) { return zernioFetch('GET', '/conversations/' + encodeURIComponent(id)); },
   responderComentario: function(idComentario, texto) { return zernioFetch('POST', '/comments/' + encodeURIComponent(idComentario) + '/replies', { text: texto }); }
 };
 
@@ -105,7 +106,7 @@ async function escucharTelegram() {
       try {
         if (m.reply_to_message) resp = await veta.respuestaDeLili(m.reply_to_message.message_id, m.text);
         else if (m.text.charAt(0) === '/') resp = await veta.comando(m.text);
-        else resp = 'Para responder a un cliente, responde a su alerta (mantén pulsado el mensaje → Responder). /ayuda para ver comandos.';
+        else resp = await veta.mensajeSuelto(m.text);
       } catch (e) { resp = '⚠️ No pude hacerlo: ' + e.message.slice(0, 200); }
       await telegram.enviar(resp);
     }

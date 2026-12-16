@@ -16,7 +16,8 @@ function dobles(decisiones) {
     enviados, alertas,
     zernio: {
       enviarDM: async function(c, t) { enviados.push({ tipo: 'dm', destino: c, texto: t }); return { messageId: 'm' + (n++) }; },
-      responderComentario: async function(c, t) { enviados.push({ tipo: 'comentario', destino: c, texto: t }); return {}; }
+      responderComentario: async function(c, t) { enviados.push({ tipo: 'comentario', destino: c, texto: t }); return {}; },
+      conversacion: async function(id) { return { id: id, participantName: 'Liliana Hurtado', participantUsername: 'lilihurt' }; }
     },
     telegram: { enviar: async function(t) { alertas.push(t); return n++; } },
     ia: { decidir: async function(ctx) { const d = decisiones.shift(); if (typeof d === 'function') return d(ctx); return d; } }
@@ -141,5 +142,26 @@ test('flujo completo con base de datos', { skip: !URL && 'sin TEST_DATABASE_URL'
     await pool.query("UPDATE veta_mensajes SET creado_en = NOW() - INTERVAL '3 hours' WHERE conversacion = 'c5'");
     assert.strictEqual(await veta.recordarPendientes(), 1);
     assert.strictEqual(await veta.recordarPendientes(), 0);
+  });
+  await t.test('v2 con nombre visible: lee el @usuario en Zernio y reconoce la cuenta de prueba', async function() {
+    await veta.comando('/prueba lilihurt');
+    decisiones.push(respuesta);
+    const antes = d.enviados.length;
+    const r = await veta.procesarEvento({ type: 'message.received', data: { object: { id: 'mx', conversationId: 'c7', accountId: 'acc',
+      message: '¿cuánto vale una repisa de 100 cm?', senderName: 'Liliana Hurtado', direction: 'incoming', attachments: [] } } });
+    assert.strictEqual(r.accion, 'respondida');
+    assert.strictEqual(d.enviados.length, antes + 1);
+    assert.strictEqual(d.enviados[d.enviados.length - 1].destino, 'c7');
+  });
+
+  await t.test('"ok" sin responder a la alerta: solo si hay una sola abierta', async function() {
+    assert.match(await veta.mensajeSuelto('hola'), /responde a su alerta/);
+    await pool.query("UPDATE veta_pendientes SET estado = 'descartado' WHERE estado = 'abierto'");
+    assert.match(await veta.mensajeSuelto('ok'), /No hay alertas/);
+    decisiones.push(respuesta);
+    await veta.procesarEvento(dm('c8', 'cliente8', '¿precio repisa 60?'));
+    const antes = d.enviados.length;
+    assert.match(await veta.mensajeSuelto('Ok'), /Enviado a @cliente8/);
+    assert.strictEqual(d.enviados.length, antes + 1);
   });
 });
