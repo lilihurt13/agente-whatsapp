@@ -33,15 +33,27 @@ const zernio = {
 
 const TG = 'https://api.telegram.org/bot' + E.VETA_TELEGRAM_TOKEN;
 const telegram = {
-  enviar: async function(texto) {
+  // opciones: { botones: [[{text, callback_data}]] } o { forzarRespuesta: true }
+  enviar: async function(texto, opciones) {
     if (!E.VETA_TELEGRAM_TOKEN || !E.TELEGRAM_CHAT_ID) { console.log('[veta] (sin Telegram) ' + texto); return null; }
+    const cuerpo = { chat_id: E.TELEGRAM_CHAT_ID, text: texto.slice(0, 4000), disable_web_page_preview: true };
+    if (opciones && opciones.botones) cuerpo.reply_markup = { inline_keyboard: opciones.botones };
+    if (opciones && opciones.forzarRespuesta) cuerpo.reply_markup = { force_reply: true, input_field_placeholder: 'Tu respuesta para el cliente' };
     try {
       const r = await fetch(TG + '/sendMessage', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: E.TELEGRAM_CHAT_ID, text: texto.slice(0, 4000), disable_web_page_preview: true }) });
+        body: JSON.stringify(cuerpo) });
       const j = await r.json();
       if (!j.ok) { console.error('[veta] Telegram rechazó el mensaje: ' + j.error_code + ' ' + j.description); return null; }
       return j.result.message_id;
     } catch (e) { console.error('[veta] Telegram no respondió:', e.message); return null; }
+  },
+  llamar: async function(metodo, cuerpo) {
+    try {
+      const r = await fetch(TG + '/' + metodo, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo) });
+      const j = await r.json();
+      if (!j.ok) console.error('[veta] Telegram ' + metodo + ': ' + j.description);
+      return j;
+    } catch (e) { console.error('[veta] Telegram ' + metodo + ':', e.message); return null; }
   }
 };
 
@@ -93,14 +105,26 @@ app.post('/webhooks/zernio', express.raw({ type: '*/*', limit: '2mb' }), async f
 
 // Telegram: Veta lee las respuestas y comandos de Lili (consulta larga).
 let desplazamiento = 0;
+async function atenderBoton(cq) {
+  const chat = cq.message && cq.message.chat && cq.message.chat.id;
+  if (String(chat) !== String(E.TELEGRAM_CHAT_ID)) { await telegram.llamar('answerCallbackQuery', { callback_query_id: cq.id }); return; }
+  let r;
+  try { r = await veta.accionBoton(cq.data); }
+  catch (e) { r = { texto: '⚠️ No pude hacerlo: ' + e.message.slice(0, 200), final: false }; }
+  await telegram.llamar('answerCallbackQuery', { callback_query_id: cq.id, text: r.texto ? r.texto.slice(0, 180) : '' });
+  if (r.final) await telegram.llamar('editMessageReplyMarkup', { chat_id: chat, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } });
+  if (r.texto) await telegram.enviar(r.texto);
+}
+
 async function escucharTelegram() {
   if (!E.VETA_TELEGRAM_TOKEN) return;
   try {
-    const r = await fetch(TG + '/getUpdates?timeout=25&offset=' + desplazamiento);
+    const r = await fetch(TG + '/getUpdates?timeout=25&allowed_updates=' + encodeURIComponent('["message","callback_query"]') + '&offset=' + desplazamiento);
     const j = await r.json();
     if (!j.ok) { console.error('[veta] Telegram getUpdates: ' + j.description); await new Promise(function(ok) { setTimeout(ok, 30000); }); }
     for (const u of (j.result || [])) {
       desplazamiento = u.update_id + 1;
+      if (u.callback_query) { await atenderBoton(u.callback_query); continue; }
       const m = u.message;
       if (!m || !m.text || String(m.chat.id) !== String(E.TELEGRAM_CHAT_ID)) continue;
       let resp;
@@ -109,7 +133,7 @@ async function escucharTelegram() {
         else if (m.text.charAt(0) === '/') resp = await veta.comando(m.text);
         else resp = await veta.mensajeSuelto(m.text);
       } catch (e) { resp = '⚠️ No pude hacerlo: ' + e.message.slice(0, 200); }
-      await telegram.enviar(resp);
+      if (resp) await telegram.enviar(resp);
     }
   } catch (e) {
     console.error('[veta] Telegram:', e.message);

@@ -10,16 +10,16 @@ const { crearVeta, normalizarEvento, firmaValida } = require('../nucleo');
 const URL = process.env.TEST_DATABASE_URL;
 
 function dobles(decisiones) {
-  const enviados = [], alertas = [];
+  const enviados = [], alertas = [], botones = [];
   let n = 100;
   return {
-    enviados, alertas,
+    enviados, alertas, botones,
     zernio: {
       enviarDM: async function(c, t) { enviados.push({ tipo: 'dm', destino: c, texto: t }); return { messageId: 'm' + (n++) }; },
       responderComentario: async function(c, t) { enviados.push({ tipo: 'comentario', destino: c, texto: t }); return {}; },
       conversacion: async function(id) { return { id: id, participantName: 'Liliana Hurtado', participantUsername: 'lilihurt' }; }
     },
-    telegram: { enviar: async function(t) { alertas.push(t); return n++; } },
+    telegram: { enviar: async function(t, o) { alertas.push(t); botones.push(o && o.botones ? o.botones : (o && o.forzarRespuesta ? 'forzar' : null)); return n++; } },
     ia: { decidir: async function(ctx) { const d = decisiones.shift(); if (typeof d === 'function') return d(ctx); return d; } }
   };
 }
@@ -55,7 +55,7 @@ test('firma Standard Webhooks', function() {
 test('flujo completo con base de datos', { skip: !URL && 'sin TEST_DATABASE_URL' }, async function(t) {
   const pool = new Pool({ connectionString: URL });
   t.after(function() { return pool.end(); });
-  await pool.query('DROP TABLE IF EXISTS veta_eventos, veta_mensajes, veta_conversaciones, veta_pendientes, veta_conocimiento, veta_config');
+  await pool.query('DROP TABLE IF EXISTS veta_eventos, veta_mensajes, veta_conversaciones, veta_pendientes, veta_conocimiento, veta_config, veta_tg');
 
   const respuesta = { accion: 'responder', respuesta: 'La de 60 cm queda en $220.000 😊', mensaje_espera: '', motivo: 'precio de tabla', oportunidad: 'media' };
   const escala = { accion: 'escalar', respuesta: 'Borrador [precio lo confirma Lili]', mensaje_espera: 'Déjame confirmarlo con Lili 😊', motivo: 'medida personalizada', oportunidad: 'alta' };
@@ -138,7 +138,8 @@ test('flujo completo con base de datos', { skip: !URL && 'sin TEST_DATABASE_URL'
   });
 
   await t.test('pendientes y recordatorio', async function() {
-    assert.match(await veta.comando('/pendientes'), /otra/);
+    assert.strictEqual(await veta.comando('/pendientes'), null);
+    assert.ok(d.alertas.some(function(a) { return /@otra/.test(a); }));
     await pool.query("UPDATE veta_mensajes SET creado_en = NOW() - INTERVAL '3 hours' WHERE conversacion = 'c5'");
     assert.strictEqual(await veta.recordarPendientes(), 1);
     assert.strictEqual(await veta.recordarPendientes(), 0);
@@ -186,5 +187,127 @@ test('flujo completo con base de datos', { skip: !URL && 'sin TEST_DATABASE_URL'
     decisiones.push(respuesta);
     await veta.procesarEvento({ type: 'comment.received', data: { object: { accountId: 'acc', platformPostId: 'p9', id: '77', text: 'Precio', author: { username: 'lilihurt' } } } });
     assert.match(d.alertas.pop(), /🧪[\s\S]*en público/);
+  });
+
+  // ---- sincronización de respuestas y botones ----
+  function cbDe(conv, accion) {
+    return pool.query('SELECT n FROM veta_conversaciones WHERE conversacion = $1', [conv]).then(function(r) { return 'v:' + accion + ':' + r.rows[0].n; });
+  }
+  function comentario(id, texto, usuario, padre) {
+    const o = { accountId: 'acc', platformPostId: 'p5', id: 'acc:p5:' + id, message: texto, from: { username: usuario } };
+    if (padre) o.parentId = 'acc:p5:' + padre;
+    return { type: 'comment.received', data: { object: o } };
+  }
+
+  await t.test('comentario respondido por Veta deja de estar pendiente (y su eco no cuenta)', async function() {
+    decisiones.push(respuesta);
+    const r = await veta.procesarEvento(comentario('500', 'Precio', 'lilihurt'));
+    assert.strictEqual(r.accion, 'respondida');
+    const pend = (await veta.conversacionesPendientes()).map(function(x) { return x.conversacion; });
+    assert.ok(pend.indexOf('comentario:acc:p5:500') < 0);
+    const eco = await veta.procesarEvento(comentario('501', respuesta.respuesta, 'hechoporlili', '500'));
+    assert.strictEqual(eco.accion, 'propio');
+  });
+
+  await t.test('corrige datos viejos con la clave sin prefijo, sin enviar nada', async function() {
+    await pool.query("INSERT INTO veta_mensajes (canal, conversacion, usuario, autor, texto) VALUES ('comentario', 'comentario:acc:p5:600', 'lilihurt', 'cliente', 'Precio')");
+    await pool.query("INSERT INTO veta_conversaciones (conversacion, canal, usuario) VALUES ('comentario:acc:p5:600', 'comentario', 'lilihurt')");
+    await pool.query("INSERT INTO veta_mensajes (canal, conversacion, usuario, autor, texto) VALUES ('comentario', 'acc:p5:600', 'lilihurt', 'veta', 'hola')");
+    await pool.query("INSERT INTO veta_conversaciones (conversacion, canal, usuario) VALUES ('acc:p5:600', 'comentario', 'lilihurt')");
+    const antes = d.enviados.length;
+    await veta.asegurarTablas();
+    const pend = (await veta.conversacionesPendientes()).map(function(x) { return x.conversacion; });
+    assert.ok(pend.indexOf('comentario:acc:p5:600') < 0);
+    assert.strictEqual(d.enviados.length, antes);
+  });
+
+  await t.test('Lili responde un comentario desde Instagram: se cierra solo', async function() {
+    decisiones.push(escala);
+    await veta.procesarEvento(comentario('700', '¿Hacen envíos a Cali?', 'cliente7'));
+    assert.ok((await veta.conversacionesPendientes()).some(function(x) { return x.conversacion === 'comentario:acc:p5:700'; }));
+    const r = await veta.procesarEvento(comentario('701', 'Sí, enviamos a Cali 😊', 'hechoporlili', '700'));
+    assert.strictEqual(r.accion, 'respondido_por_lili');
+    assert.ok(!(await veta.conversacionesPendientes()).some(function(x) { return x.conversacion === 'comentario:acc:p5:700'; }));
+    const ab = await pool.query("SELECT 1 FROM veta_pendientes WHERE conversacion = 'comentario:acc:p5:700' AND estado = 'abierto'");
+    assert.strictEqual(ab.rowCount, 0);
+  });
+
+  await t.test('Lili responde un DM desde Instagram: se cierra solo', async function() {
+    decisiones.push(escala);
+    await veta.procesarEvento(dm('c20', 'cliente20', '¿tienen color nogal?'));
+    await veta.procesarEvento({ type: 'message.sent', data: { object: { conversationId: 'c20', message: 'Sí, también en nogal', direction: 'outgoing' } } });
+    assert.ok(!(await veta.conversacionesPendientes()).some(function(x) { return x.conversacion === 'c20'; }));
+  });
+
+  await t.test('alerta con botones; ✅ envía una sola vez', async function() {
+    decisiones.push(respuesta);
+    await veta.procesarEvento(dm('c21', 'cliente21', '¿precio repisa 60?'));
+    const b = d.botones[d.botones.length - 1];
+    const textos = [].concat.apply([], b).map(function(x) { return x.text; });
+    ['✅ Aprobar y enviar', '✏️ Editar respuesta', '☑️ Ya respondido', '👤 Lo atiendo yo', '❌ Descartar', '🔕 Ignorar'].forEach(function(x) { assert.ok(textos.indexOf(x) >= 0, x); });
+    const cb = await cbDe('c21', 'env');
+    const antes = d.enviados.length;
+    assert.match((await veta.accionBoton(cb)).texto, /Enviado/);
+    const otra = await veta.accionBoton(cb);
+    assert.strictEqual(d.enviados.length, antes + 1);
+    assert.doesNotMatch(otra.texto, /Enviado a/);
+  });
+
+  await t.test('borrador con [ ] no muestra ✅', async function() {
+    decisiones.push({ accion: 'escalar', respuesta: 'Sí: [Lili: precio]', mensaje_espera: '', motivo: 'medida', oportunidad: 'alta' });
+    await veta.procesarEvento(dm('c22', 'cliente22', '¿de 30 cm?'));
+    const textos = [].concat.apply([], d.botones[d.botones.length - 1]).map(function(x) { return x.text; });
+    assert.ok(textos.indexOf('✅ Aprobar y enviar') < 0);
+  });
+
+  await t.test('☑️ Ya respondido cierra y cancela recordatorios sin enviar', async function() {
+    const antes = d.enviados.length;
+    const r = await veta.accionBoton(await cbDe('c22', 'res'));
+    assert.ok(r.final);
+    assert.strictEqual(d.enviados.length, antes);
+    assert.ok(!(await veta.conversacionesPendientes()).some(function(x) { return x.conversacion === 'c22'; }));
+    await pool.query("UPDATE veta_mensajes SET creado_en = NOW() - INTERVAL '3 hours' WHERE conversacion = 'c22'");
+    await pool.query("UPDATE veta_conversaciones SET atendida_en = NOW() WHERE conversacion = 'c22'");
+    assert.ok(!(await veta.conversacionesPendientes()).some(function(x) { return x.conversacion === 'c22'; }));
+  });
+
+  await t.test('✏️ Editar: Lili escribe, se envía y se aprende', async function() {
+    decisiones.push(escala);
+    await veta.procesarEvento(dm('c23', 'cliente23', '¿de 137 cm?'));
+    await veta.accionBoton(await cbDe('c23', 'edi'));
+    assert.strictEqual(d.botones[d.botones.length - 1], 'forzar');
+    const idPregunta = (await pool.query("SELECT msg_id FROM veta_tg WHERE conversacion = 'c23' ORDER BY creado_en DESC, msg_id DESC LIMIT 1")).rows[0].msg_id;
+    const antes = d.enviados.length;
+    assert.match(await veta.respuestaDeLili(idPregunta, 'La de 137 cm queda en $380.000'), /aprendido/);
+    assert.strictEqual(d.enviados.length, antes + 1);
+    assert.ok(!(await veta.conversacionesPendientes()).some(function(x) { return x.conversacion === 'c23'; }));
+  });
+
+  await t.test('👤 Lo atiendo yo, ❌ Descartar y 🔕 Ignorar', async function() {
+    decisiones.push(escala, escala, escala);
+    await veta.procesarEvento(dm('c24', 'cliente24', 'hola'));
+    await veta.procesarEvento(dm('c25', 'cliente25', 'hola'));
+    await veta.procesarEvento(dm('c26', 'amiga', 'jaja'));
+    const antes = d.enviados.length;
+    assert.match((await veta.accionBoton(await cbDe('c24', 'yo'))).texto, /La atiendes tú/);
+    assert.match((await veta.accionBoton(await cbDe('c25', 'des'))).texto, /Descartado/);
+    assert.match((await veta.accionBoton(await cbDe('c26', 'ign'))).texto, /Ignoro/);
+    assert.strictEqual(d.enviados.length, antes);
+    const r = await veta.procesarEvento(dm('c26', 'amiga', 'otra vez'));
+    assert.strictEqual(r.accion, 'ignorada');
+    const pend = (await veta.conversacionesPendientes()).map(function(x) { return x.conversacion; });
+    ['c24', 'c25', 'c26'].forEach(function(c) { assert.ok(pend.indexOf(c) < 0, c); });
+  });
+
+  await t.test('/pendientes y recordatorios traen botones', async function() {
+    decisiones.push(escala);
+    await veta.procesarEvento(dm('c27', 'cliente27', '¿precio?'));
+    const n0 = d.botones.length;
+    assert.strictEqual(await veta.comando('/pendientes'), null);
+    assert.ok(d.botones.slice(n0).some(function(b) { return Array.isArray(b); }));
+    await pool.query("UPDATE veta_mensajes SET creado_en = NOW() - INTERVAL '3 hours' WHERE conversacion = 'c27'");
+    const n1 = d.botones.length;
+    assert.ok((await veta.recordarPendientes()) >= 1);
+    assert.ok(d.botones.slice(n1).some(function(b) { return Array.isArray(b); }));
   });
 });
