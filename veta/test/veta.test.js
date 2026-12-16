@@ -164,4 +164,22 @@ test('flujo completo con base de datos', { skip: !URL && 'sin TEST_DATABASE_URL'
     assert.match(await veta.mensajeSuelto('Ok'), /Enviado a @cliente8/);
     assert.strictEqual(d.enviados.length, antes + 1);
   });
+  await t.test('un borrador con [ ] nunca se envía: ni con ok ni solo', async function() {
+    await pool.query("UPDATE veta_pendientes SET estado = 'descartado' WHERE estado = 'abierto'");
+    decisiones.push({ accion: 'escalar', respuesta: 'Claro: [Lili: confirmar precio]', mensaje_espera: 'Déjame confirmarlo con Lili 😊', motivo: 'medida', oportunidad: 'alta' });
+    const antes = d.enviados.length;
+    await veta.procesarEvento(dm('c10', 'lilihurt', '¿de 25 cm de fondo?'));
+    assert.strictEqual(d.enviados.length, antes + 1); // solo el mensaje de espera
+    assert.match(d.alertas.pop(), /datos por completar/);
+    assert.match(await veta.mensajeSuelto('ok'), /No lo envío/);
+    assert.strictEqual(d.enviados.length, antes + 1);
+    decisiones.push({ accion: 'responder', respuesta: 'Vale [precio]', mensaje_espera: '', motivo: '', oportunidad: 'media' });
+    const r = await veta.procesarEvento(dm('c11', 'lilihurt', 'hola'));
+    assert.strictEqual(r.accion, 'escalada');
+    assert.strictEqual(d.enviados.length, antes + 1);
+    // Lili escribe el texto final: se envía y se aprende
+    const p = (await pool.query("SELECT telegram_msg_id FROM veta_pendientes WHERE conversacion = 'c10'")).rows[0];
+    assert.match(await veta.respuestaDeLili(p.telegram_msg_id, 'Sí, de 25 cm queda en $390.000'), /aprendido/);
+    assert.strictEqual(d.enviados.length, antes + 2);
+  });
 });

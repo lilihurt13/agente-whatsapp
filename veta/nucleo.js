@@ -21,6 +21,9 @@ const ESQUEMA = [
   `ALTER TABLE veta_eventos ADD COLUMN IF NOT EXISTS resultado TEXT`
 ];
 
+// Un borrador con notas internas para Lili ([Lili: …], [precio …]) nunca puede salir a un cliente.
+function tieneHuecos(texto) { return /\[[^\]]*\]|\{\{|\bLili:/.test(String(texto || '')); }
+
 function primero() {
   for (let i = 0; i < arguments.length; i++) {
     const v = arguments[i];
@@ -132,6 +135,7 @@ function crearVeta(dep) {
   }
 
   async function enviar(canal, destino, texto, usuario) {
+    if (tieneHuecos(texto)) throw new Error('el texto tiene datos por completar entre corchetes; no lo envío');
     if (canal === 'dm') {
       enviadosRecientes.push({ conversacion: destino, texto: texto, en: ahora().getTime() });
       if (enviadosRecientes.length > 200) enviadosRecientes.shift();
@@ -152,7 +156,9 @@ function crearVeta(dep) {
       p.oportunidad && p.oportunidad !== 'ninguna' ? 'Oportunidad de venta: ' + p.oportunidad : null,
       p.borrador ? 'Borrador: «' + p.borrador + '»' : null,
       '',
-      'Responde a ESTE mensaje: ok = envío el borrador · no = lo descarto · pausa = la atiendes tú · o escribe tu respuesta y la envío y la aprendo.'
+      tieneHuecos(p.borrador)
+        ? '✍️ El borrador tiene datos por completar [ ], así que «ok» no lo envía. Responde a ESTE mensaje con el texto final (lo envío y lo aprendo) · no = lo descarto · pausa = la atiendes tú.'
+        : 'Responde a ESTE mensaje: ok = envío el borrador · no = lo descarto · pausa = la atiendes tú · o escribe tu respuesta y la envío y la aprendo.'
     ].filter(function(l) { return l !== null; });
     const msgId = await telegram.enviar(lineas.join('\n'));
     if (msgId) await db.query('UPDATE veta_pendientes SET telegram_msg_id = $2 WHERE id = $1', [p.id, msgId]);
@@ -187,6 +193,9 @@ function crearVeta(dep) {
 
     if (decision.accion === 'ignorar') return { accion: 'ignorar' };
 
+    if (decision.accion === 'responder' && tieneHuecos(decision.respuesta)) {
+      decision = Object.assign({}, decision, { accion: 'escalar', motivo: 'el borrador tiene datos por completar' });
+    }
     if (decision.accion === 'responder' && decision.respuesta && puedeEnviarSola) {
       await enviar(canal, destinoRespuesta, decision.respuesta, usuario);
       if (decision.oportunidad === 'alta') {
@@ -195,7 +204,7 @@ function crearVeta(dep) {
       return { accion: 'respondida', decision: decision };
     }
 
-    if (decision.accion === 'escalar' && decision.mensaje_espera && puedeEnviarSola && canal === 'dm') {
+    if (decision.accion === 'escalar' && decision.mensaje_espera && !tieneHuecos(decision.mensaje_espera) && puedeEnviarSola && canal === 'dm') {
       await enviar(canal, destinoRespuesta, decision.mensaje_espera, usuario);
     }
     await crearPendiente({
@@ -264,6 +273,7 @@ function crearVeta(dep) {
     const cerrar = function(estado) { return db.query('UPDATE veta_pendientes SET estado = $2 WHERE id = $1', [p.id, estado]); };
     if (/^ok$/i.test(t)) {
       if (!p.borrador) return 'No hay borrador para enviar. Escribe tu respuesta.';
+      if (tieneHuecos(p.borrador)) return '✍️ No lo envío: el borrador tiene datos por completar entre [ ]. Responde a la alerta con el texto final y lo envío.';
       await enviar(p.canal, p.ref, p.borrador, p.usuario); await cerrar('enviado');
       return '✅ Enviado a @' + p.usuario + '.';
     }
@@ -383,4 +393,4 @@ function forma(v, prof) {
   return o;
 }
 
-module.exports = { crearVeta, normalizarEvento, firmaValida, forma, ESQUEMA };
+module.exports = { crearVeta, tieneHuecos, normalizarEvento, firmaValida, forma, ESQUEMA };
