@@ -3782,7 +3782,29 @@ function escalarCotizacionSinPrecio(from, razonInterna, mensajeCliente) {
 // - procesando[from] se limpia en TODAS las salidas (éxito, escalamiento
 //   por regla de negocio, o error) — nunca deja al lead "trabado".
 // ═══════════════════════════════════════════════════════════════════════════
+const pilotoCotizadorOlivia = require('./cotizador-compartido').crearPiloto('olivia');
+
 async function manejarCotizacionRepisa(from, texto, tag, systemConContexto, mensajesLimpios) {
+  if (pilotoCotizadorOlivia.activo(from)) {
+    try {
+      if (pausadoTodo || pausados[from]) return;
+      const resultado = tag.origenContexto ? { estado: 'revision' }
+        : await pilotoCotizadorOlivia.consultar(from, {
+          largo: tag.largoCm, profundidad: tag.profundidadCm, cantidad: tag.cantidad,
+          ciudad: tag.ciudad, modalidad: tag.modalidadTag,
+        });
+      if (pausadoTodo || pausados[from]) return;
+      const alerta = resultado.alertaPrivada || {};
+      const detalle = resultado.estado === 'por_aprobar' ? 'Revisar solicitud #' + alerta.revisionId
+        : resultado.estado === 'flete_pendiente' ? 'Confirmar flete; no se calculó total de envío.'
+        : resultado.estado === 'catalogo' ? resultado.borrador
+        : 'Confirmar datos; no se usó la lista anterior.';
+      notificarLili(from, 'Cotizador compartido: ' + detalle);
+    } catch {
+      if (!pausadoTodo && !pausados[from]) notificarLili(from, 'Cotizador compartido no disponible.');
+    } finally { delete procesando[from]; }
+    return;
+  }
   try {
     if (!tag.elegibleParaCalculoAutomatico) {
       escalarCotizacionSinPrecio(from, 'cantidad=' + tag.cantidad + ' (mayor a 1 — sin lógica de descuento por volumen implementada, ver docs/PENDIENTES.md)');
@@ -4042,6 +4064,12 @@ function procesarMensaje(from, texto, leadId, referralData) {
       return;
     }
 
+    if (pilotoCotizadorOlivia.activo(from) && /\brepisas?\b/i.test(texto + ' ' + respuesta) && /\$\s*\d|\bCOP\b|\d+\s+pesos/i.test(respuesta)) {
+      if (!pausadoTodo && !pausados[from]) notificarLili(from, 'Precio de repisa sin datos estructurados; confirmar medidas, cantidad y ciudad.');
+      delete procesando[from];
+      return;
+    }
+
     // 🆕 FASE 7 (27 jul) — Claude no emitió el tag. Si además eligió
     // escalar ([ESCALAR]), antes de aceptar ese escalamiento intentamos
     // resolver la cotización nosotros mismos desde el historial reciente
@@ -4056,6 +4084,7 @@ function procesarMensaje(from, texto, leadId, referralData) {
         console.log('💲🔍 [ESCALAR] de Claude anulado — cotización segura detectada por contexto para ' + from + ': ' + JSON.stringify(contextoRepisa));
         var tagSintetico = {
           tagEncontrado: true,
+          origenContexto: true,
           largoCm: contextoRepisa.largoCm,
           profundidadCm: contextoRepisa.profundidadCm,
           cantidad: contextoRepisa.cantidad,
@@ -4170,6 +4199,12 @@ function procesarMensaje(from, texto, leadId, referralData) {
         if (tagCotizacionReintento) {
           console.log('💲 Tag COTIZAR_REPISA detectado (reintento) para ' + from + ': ' + JSON.stringify(tagCotizacionReintento));
           manejarCotizacionRepisa(from, texto, tagCotizacionReintento, systemConContexto, mensajesLimpios);
+          return;
+        }
+
+        if (pilotoCotizadorOlivia.activo(from) && /\brepisas?\b/i.test(texto + ' ' + respuesta) && /\$\s*\d|\bCOP\b|\d+\s+pesos/i.test(respuesta)) {
+          if (!pausadoTodo && !pausados[from]) notificarLili(from, 'Precio de repisa sin datos estructurados; confirmar medidas, cantidad y ciudad.');
+          delete procesando[from];
           return;
         }
 
