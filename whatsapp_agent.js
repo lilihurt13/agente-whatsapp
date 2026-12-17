@@ -2233,7 +2233,7 @@ function guardiaPanelArchivo(req,res,next) {
   next(); // La autorización antigua de archivos valida después de Multer.
 }
 app.use('/panel',function(_req,res,next){
-  res.set({'Cache-Control':'no-store, private','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'});
+  res.set({'Cache-Control':'no-store, private','Referrer-Policy':_req.query.token !== undefined ? 'no-referrer' : 'same-origin','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'});
   next();
 });
 app.post('/panel/entrar',express.urlencoded({extended:false,limit:'4kb'}),function(req,res) {
