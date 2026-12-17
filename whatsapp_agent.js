@@ -933,27 +933,32 @@ function guardarConversacion(numero) {
   ).catch(function(e) { console.error('Error guardando conversacion ' + numero + ':', e.message); });
 }
 
-function marcarPausado(numero) {
-  // PROTECCIÓN: el número de Lili NUNCA debe pausarse por el sistema automático
-  // (ni por escalado, ni por marcar estado, ni por nada). Si el código intenta
-  // pausar a Lili, simplemente se ignora.
-  if (numero === LILI_NUMERO) return;
-  pausados[numero] = true;
-  pool.query('INSERT INTO pausados (numero) VALUES ($1) ON CONFLICT (numero) DO NOTHING', [numero])
-    .catch(function(e) { console.error('Error pausando ' + numero + ':', e.message); });
+// Ordenar escrituras por conversación sin acoplarlas a la pausa global.
+const colaPausaChat = new Map();
+function cambiarPausaChat(numero, activar) {
+  if (numero === LILI_NUMERO && activar) return Promise.resolve(false);
+  if (activar) pausados[numero] = true;
+  const anterior = colaPausaChat.get(numero) || Promise.resolve();
+  const tarea = anterior.then(async function () {
+    try {
+      await pool.query(activar
+        ? 'INSERT INTO pausados (numero) VALUES ($1) ON CONFLICT (numero) DO NOTHING'
+        : 'DELETE FROM pausados WHERE numero = $1', [numero]);
+      if (!activar && colaPausaChat.get(numero) === tarea) delete pausados[numero];
+      return true;
+    } catch (e) {
+      console.error('Error guardando pausa de conversación:', e.message);
+      return false;
+    }
+  });
+  colaPausaChat.set(numero, tarea);
+  tarea.then(function () {
+    if (colaPausaChat.get(numero) === tarea) colaPausaChat.delete(numero);
+  });
+  return tarea;
 }
-
-function quitarPausado(numero) {
-  delete pausados[numero];
-  pool.query('DELETE FROM pausados WHERE numero = $1', [numero])
-    .catch(function(e) { console.error('Error despausando ' + numero + ':', e.message); });
-}
-
-function quitarTodosPausados() {
-  Object.keys(pausados).forEach(function(n) { delete pausados[n]; });
-  pool.query('DELETE FROM pausados')
-    .catch(function(e) { console.error('Error limpiando pausados:', e.message); });
-}
+function marcarPausado(numero) { return cambiarPausaChat(numero, true); }
+function quitarPausado(numero) { return cambiarPausaChat(numero, false); }
 
 function guardarSeguimiento(numero) {
   var s = seguimientos[numero];
@@ -970,11 +975,28 @@ function borrarSeguimiento(numero) {
     .catch(function(e) { console.error('Error borrando seguimiento ' + numero + ':', e.message); });
 }
 
-function guardarPausadoTodo() {
-  pool.query(
-    "INSERT INTO ajustes (clave, valor) VALUES ('pausadoTodo', $1) ON CONFLICT (clave) DO UPDATE SET valor = $1",
-    [pausadoTodo ? 'true' : 'false']
-  ).catch(function(e) { console.error('Error guardando pausadoTodo:', e.message); });
+let colaPausaGlobal = Promise.resolve();
+let revisionPausaGlobal = 0;
+function cambiarPausaGlobal(activar) {
+  const revision = ++revisionPausaGlobal;
+  if (activar) pausadoTodo = true;
+  const tarea = colaPausaGlobal.then(async function () {
+    try {
+      await pool.query(
+        "INSERT INTO ajustes (clave, valor) VALUES ('pausadoTodo', $1) ON CONFLICT (clave) DO UPDATE SET valor = $1",
+        [activar ? 'true' : 'false']);
+      if (revision === revisionPausaGlobal) {
+        pausadoTodo = activar;
+        return true;
+      }
+      return false;
+    } catch (e) {
+      console.error('Error guardando pausa global:', e.message);
+      throw e;
+    }
+  });
+  colaPausaGlobal = tarea.catch(function () {});
+  return tarea;
 }
 
 function guardarNota(numero) {
@@ -1968,18 +1990,30 @@ function notificarLili(from, motivo) {
   });
 }
 
-app.get('/control', function(req, res) {
+app.get('/control', async function(req, res) {
   var token = req.query.token;
   var cmd = req.query.cmd;
   var numero = req.query.numero;
   if (!tokenValido(token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
   if (numero) numero = numero.replace(/[+\s-]/g, '');
   if (numero && !esNumeroValido(numero)) return res.status(400).send('Numero invalido');
-  if (cmd === 'pausatodo') { pausadoTodo = true; guardarPausadoTodo(); return res.send('PAUSADO TODO ✅'); }
-  if (cmd === 'todo') { pausadoTodo = false; guardarPausadoTodo(); quitarTodosPausados(); return res.send('REACTIVADO TODO ✅ (incluye números individuales)'); }
-  if (cmd === 'resumir') { pausadoTodo = false; guardarPausadoTodo(); return res.send('PAUSA GLOBAL QUITADA ✅ — números individuales siguen pausados'); }
-  if (cmd === 'pausa' && numero) { marcarPausado(numero); return res.send('PAUSADO ✅ ' + numero); }
-  if (cmd === 'reanudar' && numero) { quitarPausado(numero); return res.send('REACTIVADO ✅ ' + numero); }
+  if (['pausatodo', 'todo', 'resumir'].includes(cmd)) {
+    if (!bdLista) return res.status(503).send('Base de datos no disponible.');
+    const activar = cmd === 'pausatodo';
+    let guardado;
+    try { guardado = await cambiarPausaGlobal(activar); }
+    catch { return res.status(503).send('No se pudo guardar la pausa global.'); }
+    if (!guardado) return res.status(409).send('Hay una orden global más reciente.');
+    return res.send(activar ? 'PAUSADO TODO ✅' : 'PAUSA GLOBAL QUITADA ✅ — números individuales siguen pausados');
+  }
+  if ((cmd === 'pausa' || cmd === 'reanudar') && numero) {
+    if (!bdLista) return res.status(503).send('Base de datos no disponible.');
+    const activar = cmd === 'pausa';
+    const guardado = await (activar ? marcarPausado(numero) : quitarPausado(numero));
+    if (!guardado) return res.status(503).send('No se pudo guardar la pausa de la conversación.');
+    if (Boolean(pausados[numero]) !== activar) return res.status(409).send('Hay otra orden para esta conversación.');
+    return res.send((activar ? 'PAUSADO ✅ ' : 'REACTIVADO ✅ ') + numero);
+  }
   if (cmd === 'estado') return res.json({ pausadoTodo: pausadoTodo, numerosPausados: Object.keys(pausados), seguimientos: seguimientos });
   if (cmd === 'cerrado_venta' && numero) {
     marcarPausado(numero);
@@ -2134,8 +2168,130 @@ function estadoLegible(numero) {
   return map[seg.estado] || seg.estado;
 }
 
+// Panel privado instalable. El enlace antiguo se cambia por una sesión sin
+// dejar el secreto en el icono, en el HTML ni en los enlaces de clientes.
+const NOMBRE_SESION_OLIVIA = '__Host-olivia_panel';
+const TIEMPO_SESION_OLIVIA = 30 * 24 * 60 * 60;
+const cabeceraAppOlivia = '<link rel="manifest" href="/panel/app.webmanifest"><meta name="theme-color" content="#435241"><link rel="icon" href="/panel/icon-192.png">';
+const intentosPanelOlivia = new Map();
+function compararPanelOlivia(a,b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !b || !a || a.length > 512) return false;
+  const hash = s => crypto.createHash('sha256').update(s).digest();
+  return crypto.timingSafeEqual(hash(a),hash(b));
+}
+function firmarPanelOlivia(v) {
+  return crypto.createHmac('sha256', CONTROL_TOKEN).update('olivia-panel-v1:' + v).digest('hex');
+}
+function sesionPanelOlivia(req) {
+  if (!CONTROL_TOKEN) return false;
+  const cookie = (req.get('cookie') || '').match(/(?:^|;\s*)__Host-olivia_panel=(\d{10})\.([a-f0-9]{64})(?=;|$)/);
+  const ahora = Math.floor(Date.now()/1000);
+  return !!cookie && Number(cookie[1]) > ahora && Number(cookie[1]) <= ahora + TIEMPO_SESION_OLIVIA &&
+    compararPanelOlivia(cookie[2], firmarPanelOlivia(cookie[1]));
+}
+function iniciarPanelOlivia(res) {
+  const expira = String(Math.floor(Date.now()/1000)+TIEMPO_SESION_OLIVIA);
+  res.cookie(NOMBRE_SESION_OLIVIA, expira + '.' + firmarPanelOlivia(expira), {
+    path:'/', secure:true, httpOnly:true, sameSite:'strict', maxAge: TIEMPO_SESION_OLIVIA*1000,
+  });
+}
+function origenPanelOlivia(req) {
+  const origin=req.get('origin');
+  if (!origin || req.get('sec-fetch-site') === 'cross-site') return false;
+  const host=req.get('host');
+  if (!host) return false;
+  return origin === 'https://' + host || (process.env.NODE_ENV !== 'production' &&
+    /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(host) && origin === 'http://' + host);
+}
+function paginaEntradaOlivia(res, fallo, codigo=200) {
+  return res.status(codigo).send('<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+cabeceraAppOlivia+
+    '<title>Entrar a Olivia · Hecho por Lili</title><body style="margin:0;padding:24px;background:#f5f3ef;color:#26382c;font:16px system-ui">'+
+    '<main style="max-width:32rem;margin:5vh auto"><h1>Panel de Olivia</h1><p>Abre tu enlace privado anterior o entra con la clave del panel.</p>'+
+    (fallo?'<p role="alert">No se pudo iniciar sesión. Verifica la clave o espera unos minutos.</p>':'')+
+    '<form method="post" action="/panel/entrar"><label>Clave privada<br><input style="font:inherit;padding:12px;max-width:100%;box-sizing:border-box" name="clave" type="password" autocomplete="current-password" required maxlength="512"></label> '+
+    '<button style="font:inherit;padding:12px" type="submit">Entrar</button></form></main></body></html>');
+}
+function autorizarPanelPagina(req,res) {
+  if (req.query.token !== undefined) {
+    if (!compararPanelOlivia(req.query.token, CONTROL_TOKEN)) { paginaEntradaOlivia(res,true,403);return false; }
+    iniciarPanelOlivia(res);
+    const n=typeof req.query.numero==='string' ? req.query.numero.replace(/[+\s-]/g,'') : '';
+    res.redirect(303, req.path === '/panel/chat' && esNumeroValido(n) ? '/panel/chat?numero='+encodeURIComponent(n) : '/panel');
+    return false;
+  }
+  if (!sesionPanelOlivia(req)) { paginaEntradaOlivia(res,false,401);return false; }
+  return true;
+}
+function autorizarPanelAccion(req,res, soloApp=false) {
+  const desdeApp=sesionPanelOlivia(req) && origenPanelOlivia(req);
+  if (desdeApp || (!soloApp && compararPanelOlivia(req.body?.token, CONTROL_TOKEN))) return true;
+  res.status(403).json({ok:false,error:'No autorizado'});
+  return false;
+}
+function guardiaPanelArchivo(req,res,next) {
+  if (req.get('sec-fetch-site') === 'cross-site') return res.status(403).json({ok:false});
+  next(); // La autorización antigua de archivos valida después de Multer.
+}
+app.use('/panel',function(_req,res,next){
+  res.set({'Cache-Control':'no-store, private','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'});
+  next();
+});
+app.post('/panel/entrar',express.urlencoded({extended:false,limit:'4kb'}),function(req,res) {
+  if (!origenPanelOlivia(req)) return paginaEntradaOlivia(res,true,403);
+  // No confiar en cabeceras IP suministradas por el cliente.
+  const ip=(req.ip || 'desconocida').slice(0,80);
+  const ahora=Date.now();
+  for(const [k,v] of intentosPanelOlivia) if(v.desde+600000 < ahora) intentosPanelOlivia.delete(k);
+  const anterior=intentosPanelOlivia.get(ip) || {desde:ahora,total:0};
+  if(anterior.total>=10 || (intentosPanelOlivia.size>=2048 && !intentosPanelOlivia.has(ip))) return paginaEntradaOlivia(res,true,429);
+  if(!compararPanelOlivia(req.body?.clave,CONTROL_TOKEN)){
+    anterior.total++;intentosPanelOlivia.set(ip,anterior);return paginaEntradaOlivia(res,true,403);
+  }
+  intentosPanelOlivia.delete(ip);iniciarPanelOlivia(res);res.redirect(303,'/panel');
+});
+app.get('/panel/app.webmanifest', (_req,res)=>res.type('application/manifest+json').json({
+  id:'/panel', name:'Olivia · Hecho por Lili',short_name:'Olivia',lang:'es-CO',
+  start_url:'/panel',scope:'/panel',display:'standalone',background_color:'#f5f3ef',theme_color:'#435241',
+  icons:[{src:'/panel/icon-192.png',sizes:'192x192',type:'image/png'},{src:'/panel/icon-512.png',sizes:'512x512',type:'image/png'}]
+}));
+app.get('/panel/sw.js',(_req,res)=>res.set('Service-Worker-Allowed','/panel').type('application/javascript').send(
+  "'use strict';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));"
+));
+const iconosPanelOlivia = {"192": "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAIAAADdvvtQAAACj0lEQVR42u3dwVHDMBCG0UTjxhjuHOiAoS6GHqiQO4dgKxDvv3pfAZ6gPK9EyJjr8+vTRZptWAIBJIAEkACSABJAAkgASQAJIAEkgCSABJAAEkASQAJIAAkgASQBJIAEkACSABJAAkgASQAJIAEkgCSABJAAEkACSAJIAAkgASTtb8t6uV8fnyu8Ky/vbykv9Vr/n60sgiYUU2lAi9OJYFQUEDopjAY9joB9JhA6caNo0GMUdQBET+iKDWvBUDYgeqJXz58ylAzI+Elfw0EPQ7YwrTeBjJ8e62kCKRCQ8dNmVU0gASSABJAD0IrHIBNIAAkgASSAJIAEkAASQBJAAkgACSAJIAEkgASQBJDub2v5U/14gNfcFz3rXMQEOlPPZeqBcHUuAtDJeibeuToXAUgO0fnj59CtX+ciAMkEkgASQLu6/SnLzs9g6lwEIJlAXYbQoZu+zkUAKmFo4j2rc5HinfDfejze5V978IdMzkACSAAJIAEkASSABJAAkgASQAJIAEkACSABJICkswD1e8BAnR6/tiaQABJAAsgxaLkDkAmkWECGUI/1NIEUC8gQarCSY9mfnB5bmNbewgyhBqs3rAI9HbYwhkJXbFgReu7phAdM/ZonUAXdZsMa0dNtAhlFQTdVaUAY1Z/HAYAWZBS0iW9ua/UH9IfjB53+v4UZPCYQOgB12b/QsYXRYwKhYwLRo7wJdPQAhA5Apo4tjB4TKGX/QgcgU8cWRo8JlLJ/oWMCGTwmEDpKAYSOLWz+AESPCWTwdC7mS/WyhQkgCSABJIAEkASQABJAAkgASQAJIAEkgCSABJAAEkASQAJIAAkgCSABJIAEkACSABJAAkgASQAJIAEkgCSABJDq9Q3BU8TCNyZU7wAAAABJRU5ErkJggg==", "512": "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"};
+app.get('/panel/icon-:tam.png',(req,res)=>{
+  if(!['192','512'].includes(req.params.tam))return res.sendStatus(404);
+  res.type('png').send(Buffer.from(iconosPanelOlivia[req.params.tam],'base64'));
+});
+app.post('/panel/pausa-global',async function(req,res) {
+  if (!autorizarPanelAccion(req,res,true)) return;
+  if(typeof req.body?.pausar !== 'boolean') return res.status(400).json({ok:false});
+  if (!bdLista) return res.status(503).json({ok:false,error:'Base de datos no disponible.'});
+  try {
+    if(!await cambiarPausaGlobal(req.body.pausar)) return res.status(409).json({ok:false});
+    return res.json({ok:true,pausadoTodo});
+  }
+  catch { return res.status(503).json({ok:false,error:'No se pudo guardar la pausa.'}); }
+});
+app.post('/panel/asignar',async function(req,res) {
+  if (!autorizarPanelAccion(req,res,true)) return;
+  const numero = typeof req.body?.numero === 'string' ? req.body.numero.replace(/[+\s-]/g,'') : '';
+  const cmd=req.body?.cmd;
+  if(!esNumeroValido(numero) || numero===LILI_NUMERO || !['pausa','reanudar','cerrado_venta','cerrado_perdido'].includes(cmd))
+    return res.status(400).json({ok:false});
+  if (!bdLista) return res.status(503).json({ok:false,error:'Base de datos no disponible.'});
+  const asignarLili=cmd!=='reanudar';
+  if(!await (asignarLili ? marcarPausado(numero) : quitarPausado(numero))) return res.status(503).json({ok:false});
+  if(Boolean(pausados[numero])!==asignarLili) return res.status(409).json({ok:false});
+  if (asignarLili) {
+    if(cmd==='cerrado_venta' || cmd==='cerrado_perdido') {
+      seguimientos[numero]={estado:cmd,timestamp:Date.now(),intentos:0};guardarSeguimiento(numero);
+    }
+  }
+  return res.json({ok:true});
+});
+
 app.get('/panel', function(req, res) {
-  if (!tokenValido(req.query.token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
+  if (!autorizarPanelPagina(req,res)) return;
   var leads = Object.keys(conversaciones).filter(function(n) { return n !== LILI_NUMERO; });
   leads.sort(function(a, b) {
     var ta = ultimaActividad[a] || 0;
@@ -2176,14 +2332,14 @@ app.get('/panel', function(req, res) {
 
   function tarjetaLead(n, conCheckbox) {
     var dias = Math.floor((ahoraTs - (ultimaActividad[n] || 0)) / (24 * 60 * 60 * 1000));
-    var h = conCheckbox ? '<div class="lead lead-frio">' : ('<a class="lead" href="/panel/chat?token=' + CONTROL_TOKEN + '&numero=' + encodeURIComponent(n) + '">');
+    var h = conCheckbox ? '<div class="lead lead-frio">' : ('<a class="lead" href="/panel/chat?numero=' + encodeURIComponent(n) + '">');
     if (conCheckbox) {
       h += '<label class="check-wrap"><input type="checkbox" class="chk-frio" value="' + escapeHtml(n) + '">';
       h += '<span><div class="num">+' + escapeHtml(n) + '</div>';
       h += '<div class="est">' + estadoLegible(n) + ' · ' + dias + ' días sin actividad</div>';
       if (notas[n]) h += '<div class="nota-prev">📝 ' + escapeHtml(notas[n]) + '</div>';
       h += '</span></label>';
-      h += '<a class="ver-chat" href="/panel/chat?token=' + CONTROL_TOKEN + '&numero=' + encodeURIComponent(n) + '">Ver chat →</a>';
+      h += '<a class="ver-chat" href="/panel/chat?numero=' + encodeURIComponent(n) + '">Ver chat →</a>';
     } else {
       h += '<div class="num">+' + escapeHtml(n) + '</div>';
       h += '<div class="est">' + estadoLegible(n) + '</div>';
@@ -2199,7 +2355,7 @@ app.get('/panel', function(req, res) {
   }
 
   var html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">';
-  html += '<title>Panel — Hecho por Lili</title><style>';
+  html += cabeceraAppOlivia + '<title>Olivia · Hecho por Lili</title><style>';
   html += 'body{font-family:-apple-system,sans-serif;background:#f5f3ef;margin:0;padding:16px;color:#3a342e}';
   html += 'h1{font-size:20px;margin-bottom:12px}';
   html += '.tabs{display:flex;gap:8px;margin-bottom:16px;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:2px}';
@@ -2222,7 +2378,13 @@ app.get('/panel', function(req, res) {
   html += '.nota-input{width:100%;box-sizing:border-box;border:1px solid #cdbfae;border-radius:8px;padding:9px;font-size:14px;font-family:inherit;resize:vertical;min-height:50px;margin-bottom:6px}';
   html += '.marcar-titulo{font-size:11px;color:#7a7268;text-align:left;margin-top:10px;margin-bottom:6px}';
   html += '</style></head><body>';
-  html += '<h1>🌿 Panel de Conversaciones</h1>';
+  html += '<h1>🌿 Panel de Olivia</h1>';
+  html += '<section aria-label="Control global de Olivia" style="background:#fff;padding:14px;border-radius:12px;margin-bottom:14px">';
+  html += '<strong id="estado-global">' + (pausadoTodo ? 'Olivia está pausada' : 'Olivia está activa') + '</strong>';
+  html += '<p style="font-size:14px;margin:6px 0 10px">Esta opción no cambia quién atiende cada conversación.</p>';
+  html += '<button class="btn-reactivar" style="min-height:44px" id="pausa-global" data-pausa="' + (pausadoTodo ? 'false' : 'true') + '">' + (pausadoTodo ? 'Reactivar Olivia' : 'Pausar Olivia globalmente') + '</button> ';
+  html += '<button class="btn-sel" style="min-height:44px" id="instalar-olivia" hidden>Instalar en mi celular</button>';
+  html += '<span role="status" id="pausa-resultado" style="display:block;margin-top:6px"></span></section>';
   html += '<input type="text" id="buscar" placeholder="🔍 Buscar por número..." style="width:100%;box-sizing:border-box;padding:12px;border:1px solid #cdbfae;border-radius:10px;font-size:15px;margin-bottom:12px;font-family:inherit" oninput="filtrarLeads(this.value)">';
 
   html += '<div class="tabs">';
@@ -2251,7 +2413,8 @@ app.get('/panel', function(req, res) {
   html += '</div>';
 
   html += '<script>';
-  html += 'var TK_PANEL="' + CONTROL_TOKEN + '";';
+  html += 'document.getElementById("pausa-global").addEventListener("click",async function(){var b=this;var pausar=b.dataset.pausa==="true";var aviso=document.getElementById("pausa-resultado");if(!confirm(pausar?"¿Pausar a Olivia para todos los chats? Los encargados no cambian.":"¿Reactivar a Olivia solo en los chats que ella lleva?"))return;b.disabled=true;try{var r=await fetch("/panel/pausa-global",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pausar:pausar})});if(!r.ok)throw Error();var d=await r.json();document.getElementById("estado-global").textContent=d.pausadoTodo?"Olivia está pausada":"Olivia está activa";b.dataset.pausa=d.pausadoTodo?"false":"true";b.textContent=d.pausadoTodo?"Reactivar Olivia":"Pausar Olivia globalmente";aviso.textContent="Los encargados de los chats no cambiaron.";}catch(e){aviso.textContent="No se pudo confirmar el cambio. Recarga el panel e inténtalo de nuevo.";}finally{b.disabled=false;}});';
+  html += 'var instalacionOlivia;window.addEventListener("beforeinstallprompt",function(e){e.preventDefault();instalacionOlivia=e;document.getElementById("instalar-olivia").hidden=false});document.getElementById("instalar-olivia").addEventListener("click",async function(){if(instalacionOlivia){await instalacionOlivia.prompt();instalacionOlivia=null;this.hidden=true;}});if("serviceWorker" in navigator)navigator.serviceWorker.register("/panel/sw.js",{scope:"/panel"}).catch(function(){});';
   html += 'function filtrarLeads(q){';
   html += 'q=q.replace(/[^0-9]/g,"");';
   html += 'var items=document.querySelectorAll(".lead,.lead-frio");';
@@ -2285,7 +2448,7 @@ app.get('/panel', function(req, res) {
   html += 'if(!mensaje){alert("Escribe el mensaje de reactivación");return;}';
   html += 'if(!confirm("¿Enviar este mensaje a "+seleccionados.length+" leads? Quedarán pausados para que les hagas seguimiento."))return;';
   html += 'var b=document.getElementById("btn-reactivar");b.disabled=true;b.textContent="Enviando...";';
-  html += 'fetch("/panel/reactivar-tanda",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK_PANEL,numeros:seleccionados,mensaje:mensaje})})';
+  html += 'fetch("/panel/reactivar-tanda",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({numeros:seleccionados,mensaje:mensaje})})';
   html += '.then(function(r){return r.json()}).then(function(d){';
   html += 'if(d.ok){alert("Enviado a "+d.enviados+" leads 🌿");location.reload();}';
   html += 'else{alert("Error al enviar");b.disabled=false;b.textContent="📨 Reactivar seleccionados";}';
@@ -2297,14 +2460,14 @@ app.get('/panel', function(req, res) {
 });
 
 app.get('/panel/chat', function(req, res) {
-  if (!tokenValido(req.query.token, CONTROL_TOKEN)) return res.status(403).send('No autorizado');
+  if (!autorizarPanelPagina(req,res)) return;
   var numero = req.query.numero;
   if (numero) numero = numero.replace(/[+\s-]/g, '');
   if (!esNumeroValido(numero)) return res.status(400).send('Numero invalido');
   var conv = conversaciones[numero] || [];
 
   var html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">';
-  html += '<title>+' + escapeHtml(numero) + '</title><style>';
+  html += cabeceraAppOlivia + '<title>+' + escapeHtml(numero) + '</title><style>';
   html += 'body{font-family:-apple-system,sans-serif;background:#e5ddd5;margin:0;padding:0;color:#3a342e}';
   html += '.top{background:#3a342e;color:#fff;padding:14px 16px;position:sticky;top:0}';
   html += '.top a{display:inline-block;color:#fff;background:rgba(255,255,255,.15);text-decoration:none;font-size:15px;padding:8px 14px;border-radius:8px;margin-bottom:10px}';
@@ -2316,7 +2479,7 @@ app.get('/panel/chat', function(req, res) {
   html += '.lili{background:#d9fdd3;margin-left:auto}';
   html += '.row{display:flex}';
   html += '.vacio{color:#888;font-style:italic;padding:20px}';
-  html += '.barra{position:fixed;bottom:0;left:0;right:0;background:#f0ece6;padding:10px;box-shadow:0 -1px 4px rgba(0,0,0,.1)}';
+  html += '.barra{position:fixed;bottom:0;left:0;right:0;background:#f0ece6;padding:10px;padding-bottom:max(10px,env(safe-area-inset-bottom));box-shadow:0 -1px 4px rgba(0,0,0,.1)}';
   html += '.barra textarea{width:100%;box-sizing:border-box;border:1px solid #cdbfae;border-radius:10px;padding:10px;font-size:15px;font-family:inherit;resize:vertical;min-height:44px}';
   html += '.fila{display:flex;gap:8px;margin-top:8px}';
   html += '.btn{flex:1;border:none;border-radius:10px;padding:12px;font-size:14px;font-weight:600;cursor:pointer}';
@@ -2331,7 +2494,7 @@ app.get('/panel/chat', function(req, res) {
   html += '.btn-borrar{width:100%;background:#8a2e2e;margin-top:4px}';
   html += '.nota-input{width:100%;box-sizing:border-box;border:1px solid #cdbfae;border-radius:8px;padding:9px;font-size:14px;font-family:inherit;resize:vertical;min-height:50px;margin-bottom:6px}';
   html += '.btn-nota{width:100%;border:none;border-radius:8px;padding:10px;font-size:13px;font-weight:600;cursor:pointer;background:#4a7c4e;color:#fff}';
-  html += '.acciones-panel{display:none;max-height:55vh;overflow-y:auto;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #cdbfae}';
+  html += '.acciones-panel{display:none;max-height:50dvh;overflow-y:auto;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid #cdbfae}';
   html += '.acciones-panel.abierto{display:block}';
   html += '.btn-acciones{background:#8a7f70;color:#fff}';
   html += '.btn-accion-full{width:100%;border:none;border-radius:10px;padding:11px;font-size:14px;font-weight:600;cursor:pointer;margin-bottom:4px}';
@@ -2344,7 +2507,7 @@ app.get('/panel/chat', function(req, res) {
   // 🆕 FASE 1A, PASO 9 — aviso de bajo impacto sobre mensajes manuales de WhatsApp Business
   html += '.aviso-manual{background:#fff6d9;color:#6b5a1e;font-size:12px;padding:8px 12px;text-align:center;border-bottom:1px solid #e8dca0}';
   html += '</style></head><body>';
-  html += '<div class="top"><a href="/panel?token=' + CONTROL_TOKEN + '">← Volver a leads</a>';
+  html += '<div class="top"><a href="/panel">← Volver a leads</a>';
   html += '<div class="n">+' + escapeHtml(numero) + '</div>';
   html += '<div class="est">' + estadoLegible(numero) + '</div></div>';
   html += '<div class="aviso-manual">Para que Olivia conserve el contexto completo, responde desde este panel o registra aquí la respuesta enviada por WhatsApp Business.</div>';
@@ -2428,36 +2591,36 @@ app.get('/panel/chat', function(req, res) {
   html += '</div>';
 
   html += '<script>';
-  html += 'var NUM="' + numero + '";var TK="' + CONTROL_TOKEN + '";';
+  html += 'var NUM="' + numero + '";';
   html += 'function enviar(e){';
   html += 'var t=document.getElementById("txt").value.trim();if(!t)return;';
   html += 'var b=e.target;b.disabled=true;b.textContent="Enviando...";';
-  html += 'fetch("/panel/enviar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM,texto:t})})';
+  html += 'fetch("/panel/enviar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({numero:NUM,texto:t})})';
   html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){location.reload()}else{alert("Error al enviar");b.disabled=false;b.textContent="Enviar"}})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent="Enviar"});}';
-  html += 'function agente(cmd){fetch("/control?cmd="+cmd+"&numero="+NUM+"&token="+TK).then(function(){location.reload()});}';
+  html += 'function agente(cmd){fetch("/panel/asignar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cmd:cmd,numero:NUM})}).then(function(r){if(!r.ok)throw Error();location.reload()}).catch(function(){alert("No se cambió el encargado. Recarga y vuelve a intentar.")});}';
   html += 'function dispararPlantilla(e){';
   html += 'if(!confirm("Se va a enviar este mensaje EXACTO a +"+NUM+":\\n\\n\\"Hola! 😊 Quería saber si pudiste revisar la información de tu repisa en roble. Cuéntame si tienes alguna duda, con gusto te ayudo 🌿\\"\\n\\nÚsalo solo si lleva más de 24h sin escribirte. El lead quedará PAUSADO (tú sigues con el control) — si prefieres que Olivia continúe sola cuando responda, activa el agente después con el botón de arriba."))return;';
   html += 'var b=e.target;b.disabled=true;b.textContent="Enviando...";';
-  html += 'fetch("/panel/enviar-plantilla",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM})})';
+  html += 'fetch("/panel/enviar-plantilla",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({numero:NUM})})';
   html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){location.reload()}else{alert("Error al enviar la plantilla");b.disabled=false;b.textContent="📨 Enviar plantilla de reapertura"}})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent="📨 Enviar plantilla de reapertura"});}';
   html += 'function marcar(estado,e){';
   html += 'var b=e.target;var orig=b.textContent;b.disabled=true;b.textContent="✓ Listo";';
-  html += 'fetch("/panel/marcar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM,estado:estado})})';
+  html += 'fetch("/panel/marcar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({numero:NUM,estado:estado})})';
   html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){setTimeout(function(){location.reload()},700)}else{alert("Error");b.disabled=false;b.textContent=orig}})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent=orig});}';
   html += 'function cerrar(cmd,e){';
   html += 'var msg=cmd==="cerrado_venta"?"¿Marcar este lead como VENTA CERRADA? Se detiene todo el seguimiento.":"¿Marcar este lead como PERDIDO? Se detiene todo el seguimiento.";';
   html += 'if(!confirm(msg))return;';
   html += 'var b=e.target;b.disabled=true;b.textContent="✓ Listo";';
-  html += 'fetch("/control?cmd="+cmd+"&numero="+NUM+"&token="+TK)';
-  html += '.then(function(){setTimeout(function(){location.reload()},700)})';
+  html += 'fetch("/panel/asignar",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cmd:cmd,numero:NUM})})';
+  html += '.then(function(r){if(!r.ok)throw Error();location.reload()})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;});}';
   html += 'function reabrirLead(e){';
   html += 'if(!confirm("¿Reabrir este lead? Pasará a \'Atendiendo yo\' y Olivia no lo manejará hasta que lo actives."))return;';
   html += 'var b=e.target;b.disabled=true;b.textContent="Reabriendo...";';
-  html += 'fetch("/panel/reabrir",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM})})';
+  html += 'fetch("/panel/reabrir",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({numero:NUM})})';
   html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){location.reload()}else{alert("Error");b.disabled=false;b.textContent="🔄 Reabrir lead"}})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent="🔄 Reabrir lead"});}';  html += 'window.scrollTo(0, document.body.scrollHeight);';
   html += 'function toggleAcciones(){';
@@ -2467,12 +2630,12 @@ app.get('/panel/chat', function(req, res) {
   html += 'function guardarNota(e){';
   html += 'var t=document.getElementById("nota").value;';
   html += 'var b=e.target;b.disabled=true;b.textContent="Guardando...";';
-  html += 'fetch("/panel/nota",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM,nota:t})})';
+  html += 'fetch("/panel/nota",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({numero:NUM,nota:t})})';
   html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){b.textContent="✓ Nota guardada";setTimeout(function(){b.disabled=false;b.textContent="Guardar nota"},1500)}else{alert("Error");b.disabled=false;b.textContent="Guardar nota"}})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent="Guardar nota"});}';
   html += 'function enviarArchivo(input,tipo){';
   html += 'var f=input.files[0];if(!f)return;';
-  html += 'var fd=new FormData();fd.append("archivo",f);fd.append("token",TK);fd.append("numero",NUM);fd.append("tipo",tipo);';
+  html += 'var fd=new FormData();fd.append("archivo",f);fd.append("numero",NUM);fd.append("tipo",tipo);';
   html += 'alert("Enviando "+tipo+"... espera un momento 😊");';
   html += 'fetch("/panel/enviar-archivo",{method:"POST",body:fd})';
   html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){location.reload()}else{alert("Error: "+(d.error||"no se pudo enviar"))}})';
@@ -2482,8 +2645,8 @@ app.get('/panel/chat', function(req, res) {
   html += 'if(!confirm("¿Borrar TODO el historial de +"+NUM+"? Esto no se puede deshacer. Úsalo solo para tus pruebas."))return;';
   html += 'if(!confirm("Confirma una vez más: se borrará la conversación, notas y estado de este número."))return;';
   html += 'var b=e.target;b.disabled=true;b.textContent="Borrando...";';
-  html += 'fetch("/panel/borrar-historial",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:TK,numero:NUM})})';
-  html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){alert("Historial borrado 🌿");window.location.href="/panel?token="+TK}else{alert("Error");b.disabled=false;b.textContent="🗑️ Borrar historial completo"}})';
+  html += 'fetch("/panel/borrar-historial",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({numero:NUM})})';
+  html += '.then(function(r){return r.json()}).then(function(d){if(d.ok){alert("Historial borrado 🌿");window.location.href="/panel"}else{alert("Error");b.disabled=false;b.textContent="🗑️ Borrar historial completo"}})';
   html += '.catch(function(){alert("Error de conexion");b.disabled=false;b.textContent="🗑️ Borrar historial completo"});}';
   html += '</script>';
   html += '</body></html>';
@@ -2491,7 +2654,7 @@ app.get('/panel/chat', function(req, res) {
 });
 
 app.post('/panel/enviar', function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  if (!autorizarPanelAccion(req,res)) return;
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   var texto = req.body.texto || '';
   if (!esNumeroValido(numero) || !texto) return res.json({ ok: false });
@@ -2500,7 +2663,7 @@ app.post('/panel/enviar', function(req, res) {
   agregarMensaje(numero, 'assistant', texto);
   cancelarSeguimiento(numero);
 
-  enviarMensaje(numero, texto);
+  enviarMensaje(numero, texto, true);
   console.log('Respuesta manual desde panel a ' + numero);
   res.json({ ok: true });
 });
@@ -2509,8 +2672,8 @@ app.post('/panel/enviar', function(req, res) {
 // Se sube a Cloudinary, se manda por la API de Meta, y se guarda una referencia
 // en el historial para que se vea en el panel (no se puede mostrar el archivo
 // real dentro del historial de texto, pero queda claro que se envió).
-app.post('/panel/enviar-archivo', upload.single('archivo'), function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+app.post('/panel/enviar-archivo', guardiaPanelArchivo, upload.single('archivo'), function(req, res) {
+  if (!autorizarPanelAccion(req,res)) return;
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   if (!esNumeroValido(numero)) return res.json({ ok: false });
   if (!req.file) return res.json({ ok: false, error: 'No se recibió ningún archivo' });
@@ -2522,7 +2685,7 @@ app.post('/panel/enviar-archivo', upload.single('archivo'), function(req, res) {
     .then(function(url) {
       marcarPausado(numero);
 
-      var envio = tipo === 'audio' ? enviarAudio(numero, url) : enviarImagen(numero, url);
+      var envio = tipo === 'audio' ? enviarAudio(numero, url) : enviarImagen(numero, url, undefined, true);
 
       return envio.then(function() {
         var etiqueta = tipo === 'audio' ? '[Lili envió un audio]' : '[Lili envió una imagen]';
@@ -2539,7 +2702,7 @@ app.post('/panel/enviar-archivo', upload.single('archivo'), function(req, res) {
 });
 
 app.post('/panel/marcar', function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  if (!autorizarPanelAccion(req,res)) return;
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   var estado = req.body.estado || '';
   var estadosValidos = ['esperando_info', 'esperando_decision', 'cotizacion_enviada'];
@@ -2561,11 +2724,11 @@ app.post('/panel/marcar', function(req, res) {
 // el lead responda, puede activar el agente con el botón "▶️ Activar agente
 // Olivia" justo después de mandar la plantilla.
 app.post('/panel/enviar-plantilla', function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  if (!autorizarPanelAccion(req,res)) return;
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   if (!esNumeroValido(numero)) return res.json({ ok: false });
 
-  enviarPlantilla(numero, 'seguimiento_repisa', 'es_CO').then(function() {
+  enviarPlantilla(numero, 'seguimiento_repisa', 'es_CO', true).then(function() {
     marcarPausado(numero);
     agregarMensaje(numero, 'assistant', '[Lili reabrió la conversación con la plantilla de WhatsApp: "Hola! 😊 Quería saber si pudiste revisar la información de tu repisa en roble. Cuéntame si tienes alguna duda, con gusto te ayudo 🌿"]');
     cancelarSeguimiento(numero);
@@ -2578,7 +2741,7 @@ app.post('/panel/enviar-plantilla', function(req, res) {
 });
 
 app.post('/panel/nota', function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  if (!autorizarPanelAccion(req,res)) return;
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   if (!esNumeroValido(numero)) return res.json({ ok: false });
   var nota = (req.body.nota || '').slice(0, 1000);
@@ -2594,7 +2757,7 @@ app.post('/panel/nota', function(req, res) {
 // Reabre un lead cerrado (venta o perdido) — lo pasa a pausado bajo control
 // de Lili para que pueda retomar la conversación desde el panel.
 app.post('/panel/reabrir', function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  if (!autorizarPanelAccion(req,res)) return;
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   if (!esNumeroValido(numero)) return res.json({ ok: false });
 
@@ -2606,7 +2769,7 @@ app.post('/panel/reabrir', function(req, res) {
 });
 
 app.post('/panel/borrar-historial', function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  if (!autorizarPanelAccion(req,res)) return;
   var numero = (req.body.numero || '').replace(/[+\s-]/g, '');
   if (!esNumeroValido(numero)) return res.json({ ok: false });
 
@@ -2618,7 +2781,7 @@ app.post('/panel/borrar-historial', function(req, res) {
 
 // Reactivación manual en tanda de leads fríos (sin actividad hace 5+ días).
 app.post('/panel/reactivar-tanda', function(req, res) {
-  if (!tokenValido(req.body.token, CONTROL_TOKEN)) return res.status(403).json({ ok: false });
+  if (!autorizarPanelAccion(req,res)) return;
   var numeros = req.body.numeros;
   var mensaje = (req.body.mensaje || '').trim();
   if (!Array.isArray(numeros) || numeros.length === 0 || !mensaje) return res.json({ ok: false });
@@ -2634,7 +2797,7 @@ app.post('/panel/reactivar-tanda', function(req, res) {
       marcarPausado(numero);
       agregarMensaje(numero, 'assistant', mensaje);
       cancelarSeguimiento(numero);
-      enviarMensaje(numero, mensaje);
+      enviarMensaje(numero, mensaje, true);
       console.log('Reactivación manual enviada a ' + numero);
     }, idx * 3000);
   });
@@ -4531,7 +4694,8 @@ function enviarAudio(to, urlAudio) {
 }
 // ─── FIN SUBIDA DE ARCHIVOS ─────────────────────────────────────────────────
 
-function enviarImagen(to, urlFoto, caption) {
+function enviarImagen(to, urlFoto, caption, manual = false) {
+  if (!manual && (pausadoTodo || pausados[to])) return Promise.resolve(false);
   var body = {
     messaging_product: 'whatsapp',
     to: to,
@@ -4622,7 +4786,8 @@ function descargarMediaDeMetaYSubir(mediaId, esVideo) {
 // abierta. Una vez el lead responde a la plantilla, la ventana de 24h se
 // reabre y Olivia puede volver a usar texto libre normalmente.
 // ═══════════════════════════════════════════════════════════════════════════
-function enviarPlantilla(to, nombrePlantilla, codigoIdioma) {
+function enviarPlantilla(to, nombrePlantilla, codigoIdioma, manual = false) {
+  if (!manual && (pausadoTodo || pausados[to])) return Promise.resolve(false);
   return axios.post(
     'https://graph.facebook.com/v25.0/' + PHONE_NUMBER_ID + '/messages',
     {
@@ -4639,7 +4804,8 @@ function enviarPlantilla(to, nombrePlantilla, codigoIdioma) {
   });
 }
 
-function enviarMensaje(to, texto) {
+function enviarMensaje(to, texto, manual = false) {
+  if (!manual && (pausadoTodo || pausados[to])) return Promise.resolve(false);
   return axios.post(
     'https://graph.facebook.com/v25.0/' + PHONE_NUMBER_ID + '/messages',
     { messaging_product: 'whatsapp', to: to, type: 'text', text: { body: texto } },
