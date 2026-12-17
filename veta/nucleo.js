@@ -224,6 +224,20 @@ function crearVeta(dep) {
     if (ig.rows.length && ig.rows[0].ignorada) return { accion: 'ignorada' };
     if (await estaPausada(conversacion)) { log.log('[veta] conversación en pausa (la atiende Lili): ' + conversacion); return { accion: 'pausada' }; }
 
+    if (dep.cotizadorVeta) {
+      const previo = await dep.cotizadorVeta({ conversacion, usuario, texto, canal });
+      if (previo) {
+        // Once on the shared price path, older open drafts must not win.
+        await db.query("UPDATE veta_pendientes SET estado = 'reemplazado' WHERE conversacion = $1 AND estado = 'abierto'", [conversacion]);
+        await crearPendiente({
+          canal, conversacion, ref: destinoRespuesta, usuario, texto_cliente: texto,
+          borrador: ['por_aprobar', 'revision'].includes(previo.estado) ? '' : previo.borrador,
+          motivo: previo.motivo, oportunidad: 'ninguna'
+        });
+        return { accion: 'borrador_cotizador', estado: previo.estado };
+      }
+    }
+
     const esPrueba = (await cuentasPrueba()).indexOf(String(usuario).toLowerCase()) >= 0;
     const modoActual = await modo();
     const puedeEnviarSola = modoActual === 'auto' || esPrueba;

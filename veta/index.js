@@ -7,6 +7,7 @@ const { Pool } = require('pg');
 const nucleo = require('./nucleo');
 const { crearVeta, firmaValida } = nucleo;
 const { crearIA } = require('./ia');
+const { crearCotizadorVeta } = require('./cotizador-veta');
 
 const E = process.env;
 const ZERNIO = 'https://api.zernio.com/v2';
@@ -59,6 +60,7 @@ const telegram = {
 
 const veta = crearVeta({
   db: pool, zernio: zernio, telegram: telegram,
+  cotizadorVeta: crearCotizadorVeta(),
   ia: crearIA({ modelo: E.VETA_MODELO }),
   config: {
     pausaHoras: parseFloat(E.VETA_PAUSA_HORAS || '12'),
