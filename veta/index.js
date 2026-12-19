@@ -7,6 +7,7 @@ const { Pool } = require('pg');
 const nucleo = require('./nucleo');
 const { crearVeta, firmaValida } = nucleo;
 const { crearIA } = require('./ia');
+const { crearLector, crearDiario } = require('./diario-editorial');
 const { crearCotizadorVeta } = require('./cotizador-veta');
 
 const E = process.env;
@@ -70,6 +71,37 @@ const veta = crearVeta({
   }
 });
 
+// Monitoreo editorial aislado: desactivado hasta validar una lectura real.
+let diario = null;
+async function arrancarDiario() {
+  if (E.VETA_EDITORIAL_DIARIO !== '1') return;
+  const organicos = (E.VETA_EDITORIAL_ORGANICOS || '').split(',').map(x => x.trim()).filter(Boolean);
+  const candidato = crearDiario({
+    pool, organicos,
+    leer: crearLector({ cuenta:E.VETA_EDITORIAL_IG_ID, clave:E.ZERNIO_API_KEY, organicos }),
+    enviar: E.VETA_EDITORIAL_AVISOS === '1' ? texto => telegram.enviar(texto) : undefined
+  });
+  await candidato.prepararTablas();
+  diario = candidato;
+  const zona = new Intl.DateTimeFormat('en-CA', {
+    timeZone:'America/Bogota', year:'numeric', month:'2-digit', day:'2-digit',
+    hour:'2-digit', minute:'2-digit', hourCycle:'h23'
+  });
+  let enCurso=false, ultimoDia='', reintento=0;
+  async function revisarHora() {
+    const ahora = new Date();
+    const partes=Object.fromEntries(zona.formatToParts(ahora).map(({type,value})=>[type,value]));
+    const dia=partes.year+'-'+partes.month+'-'+partes.day;
+    if (enCurso || dia===ultimoDia || +ahora<reintento || Number(partes.hour)*60+Number(partes.minute)<570) return;
+    enCurso=true;
+    try { await diario.ejecutar(ahora); ultimoDia=dia; }
+    catch { reintento=+ahora+7200000; console.error('[veta editorial] La revisión diaria no terminó.'); }
+    finally { enCurso=false; }
+  }
+  setInterval(revisarHora, 15*60*1000);
+  void revisarHora();
+}
+
 const app = express();
 let ultimoEvento = null;
 
@@ -131,7 +163,11 @@ async function escucharTelegram() {
       if (!m || !m.text || String(m.chat.id) !== String(E.TELEGRAM_CHAT_ID)) continue;
       let resp;
       try {
-        if (m.reply_to_message) resp = await veta.respuestaDeLili(m.reply_to_message.message_id, m.text);
+        if (diario && /^\/contenido(?:@[a-z0-9_]+)?\s*$/i.test(m.text)) resp = await diario.ultimo();
+        else if (diario && !m.reply_to_message && /^(ok|no|pausa)$/i.test(m.text.trim())) {
+          resp = 'Usa los botones de la tarjeta o responde al mensaje de la conversación correcta.';
+        }
+        else if (m.reply_to_message) resp = await veta.respuestaDeLili(m.reply_to_message.message_id, m.text);
         else if (m.text.charAt(0) === '/') resp = await veta.comando(m.text);
         else resp = await veta.mensajeSuelto(m.text);
       } catch (e) { resp = '⚠️ No pude hacerlo: ' + e.message.slice(0, 200); }
@@ -167,6 +203,7 @@ async function arrancar() {
   await reprocesarRecientes();
   app.listen(E.PORT || 3000, function() { console.log('[veta] escuchando en el puerto ' + (E.PORT || 3000) + ' · modo ' + (E.VETA_MODO || 'borrador')); });
   escucharTelegram();
+  void arrancarDiario().catch(() => console.error('[veta editorial] No se habilitó la revisión diaria.'));
   setInterval(function() { veta.recordarPendientes().catch(function(e) { console.error('[veta] recordatorio:', e.message); }); }, 15 * 60 * 1000);
   telegram.enviar('🟣 Veta se encendió. Escríbeme /estado o /ayuda.');
 }
