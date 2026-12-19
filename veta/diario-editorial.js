@@ -19,8 +19,10 @@ function crearLector({ cuenta, fetchImpl=fetch, clave, organicos=[] }) {
       if(data.hasAnalyticsAccess===false) throw Error('La cuenta no tiene acceso a métricas');
       if(!Array.isArray(data.posts)) throw Error('Respuesta de métricas inesperada');
       for(const p of data.posts){
-        if(['AD','STORY'].includes(p?.mediaProductType)||!['published','partial'].includes(p?.status)||!esFecha(p.publishedAt)||!Array.isArray(p.platformAnalytics)) continue;
-        const a=p.platformAnalytics.find(x=>x?.platform==='instagram'&&x.accountId===cuenta&&x.status==='published'&&x.syncStatus==='synced');
+        if(['AD','STORY'].includes(p?.mediaProductType)||!['published','partial'].includes(p?.status)||!esFecha(p.publishedAt)) continue;
+        const plataformas=Array.isArray(p.platformAnalytics)?p.platformAnalytics:
+          Array.isArray(p.platforms)?p.platforms:[];
+        const a=plataformas.find(x=>x?.platform==='instagram'&&x.accountId===cuenta&&x.status==='published'&&x.syncStatus==='synced');
         const m=a?.analytics, id=a?.platformPostId;
         let url; try{url=new URL(a?.platformPostUrl)}catch{}
         if(typeof id!=='string'||!id||url?.protocol!=='https:'||!['www.instagram.com','instagram.com'].includes(url.hostname)) continue;
@@ -28,7 +30,7 @@ function crearLector({ cuenta, fetchImpl=fetch, clave, organicos=[] }) {
           p.mediaType==='video'&&(p.mediaProductType==='REELS'||url.pathname.startsWith('/reel/'))?'reel':null;
         if(!formato||!m||!esFecha(m.lastUpdated)||Date.parse(m.lastUpdated)<Date.parse(p.publishedAt)||
            Date.parse(m.lastUpdated)>+ahora||![m.reach,m.saves,m.shares].every(esMetrica)) continue;
-        resultados.push({id,formato,pauta:confirmados.has(id)?false:null,enlace:url.origin+url.pathname,fechaPublicacion:p.publishedAt,
+        resultados.push({id,formato,pauta:p.isAd===true?true:confirmados.has(id)?false:null,enlace:url.origin+url.pathname,fechaPublicacion:p.publishedAt,
           medicion:{fecha:m.lastUpdated,alcance:m.reach,guardados:m.saves,compartidos:m.shares}});
       }
       if(!Number.isSafeInteger(data.pagination?.pages)||data.pagination.pages<0) throw Error('Paginación de métricas inesperada');
@@ -51,7 +53,7 @@ function resumen(posts,señales,nuevas,fecha){
   const rec=[...nuevas].sort((a,b)=>Date.parse(b.fechaPublicacion)-Date.parse(a.fechaPublicacion)).slice(0,3);
   const accion=señales.find(s=>s.avisar);
   return ['📊 Contenido · Instagram · '+fecha,
-    ...(rec.length?rec.map(p=>p.formato+': '+p.medicion.alcance+' alcance, '+p.medicion.guardados+' guardados, '+p.medicion.compartidos+' compartidos'+(p.pauta===null?' (pauta no verificada)':'')):
+    ...(rec.length?rec.map(p=>p.formato+': '+p.medicion.alcance+' alcance, '+p.medicion.guardados+' guardados, '+p.medicion.compartidos+' compartidos'+(p.pauta===true?' (pauta)':p.pauta===null?' (pauta no verificada)':'')):
       ['Zernio no entregó métricas recientes verificables.']),
     accion ? (accion.estado==='repetir'?'Vale la pena repetir el enfoque. ':'Vale la pena cambiar el enfoque. ')+posts.find(p=>p.id===accion.id).enlace :
       'Sin una señal comparable suficiente para recomendar un cambio hoy.'
@@ -78,7 +80,7 @@ function crearDiario({ pool, leer, organicos=[], enviar, log=console.error }){
       const historico=await cliente.query(`SELECT payload FROM ${tabla} ORDER BY medida ASC`);
       const anteriores=await cliente.query('SELECT aviso FROM veta_editorial_dias WHERE aviso IS NOT NULL');
       const posts=preparar(historico.rows.map(r=>r.payload),lectura);
-      for(const p of posts) p.pauta=confirmados.has(p.id)?false:null;
+      for(const p of posts) p.pauta=p.pauta===true?true:confirmados.has(p.id)?false:null;
       const señales=revisar(posts,ahora.toISOString(),anteriores.rows.map(r=>r.aviso));
       informe=resumen(posts,señales,lectura,dia);
       const aviso=señales.find(s=>s.avisar)?.clave??null;
