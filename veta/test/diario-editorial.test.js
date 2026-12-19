@@ -58,3 +58,13 @@ test('fallo del proveedor no marca el día como revisado',async()=>{
   await assert.rejects(d.ejecutar(ahora),/sin datos/);
   assert.ok(q.includes('ROLLBACK'));assert.ok(!q.some(s=>s.startsWith('INSERT')));
 });
+
+test('usa el campo platforms observado en Zernio, sin usar el agregado',async()=>{
+  const {platformAnalytics,...n}=post();
+  const lectura=await lector(async()=>datos([{...n,isExternal:true,isAd:false,platforms:platformAnalytics,analytics:{reach:8000}}]))(ahora);
+  assert.equal(lectura.length,1);assert.equal(lectura[0].medicion.alcance,73);
+});
+test('una publicación marcada como anuncio nunca entra en la base orgánica',async()=>{
+  const [a]=await lector(async()=>datos([{...post(),isAd:true}]))(ahora);
+  assert.equal(a.pauta,true);
+});
